@@ -1,12 +1,11 @@
 
 import os
 import json
-from typing import TypedDict, Any
+from typing import TypedDict
 
 from dotenv import load_dotenv
 from groq import Groq
 from langgraph.graph import StateGraph, START, END
-from rich.diagnose import report
 
 from incident_copilot.incident_classifier import classify_incident
 from incident_copilot.evidence_retriever import retrieve_evidence
@@ -38,9 +37,31 @@ Rules:
 - Never recommend automatic production changes.
 - Never confirm a root cause without direct evidence.
 
-Return valid JSON with:
-incident_summary, observed_facts, possible_causes,
-recommended_checks, root_cause_confirmed, limitations.
+Each possible_causes item MUST be a JSON object containing:
+- hypothesis: string
+- confidence: string
+- supporting_evidence: JSON array
+- missing_evidence: JSON array
+
+Never invent supporting evidence or confidence.
+Use "Not assessed" when confidence cannot be established.
+
+Always return all required fields.
+Never omit a field.
+
+Return this JSON structure:
+
+{
+    "incident_summary": "Incident summary",
+    "observed_facts": [],
+    "possible_causes": [],
+    "recommended_checks": [],
+    "root_cause_confirmed": false,
+    "limitations": []
+}
+
+root_cause_confirmed must always be a boolean.
+Use empty arrays when no findings are available.
 """
 
 
@@ -126,7 +147,7 @@ def investigate_node(state: InvestigationState) -> dict:
             "Respect the deterministic classification. "
             "Distinguish simulated and non-simulated evidence. "
             "Use historical incidents only as context. "
-            "Do not confirm a root cause without proof."
+            "Do not confirm a root cause without direct evidence."
         ),
     }
 
@@ -135,7 +156,10 @@ def investigate_node(state: InvestigationState) -> dict:
     response = client.chat.completions.create(
         model=model,
         messages=[
-            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {
+                "role": "system",
+                "content": SYSTEM_INSTRUCTIONS,
+            },
             {
                 "role": "user",
                 "content": (
@@ -157,35 +181,55 @@ def investigate_node(state: InvestigationState) -> dict:
         raise RuntimeError("Groq returned an empty response.")
 
     try:
-        report = json.loads(response_text)
+        investigation_report = json.loads(response_text)
     except json.JSONDecodeError as exc:
         raise RuntimeError("Groq returned invalid JSON.") from exc
 
+    if not isinstance(investigation_report, dict):
+        raise RuntimeError(
+            "Groq investigation report must be a JSON object."
+        )
+
     usage = response.usage
 
-    report["model"] = model
-    report["usage"] = {
+    investigation_report["model"] = model
+    investigation_report["usage"] = {
         "prompt_tokens": usage.prompt_tokens if usage else 0,
         "completion_tokens": usage.completion_tokens if usage else 0,
         "total_tokens": usage.total_tokens if usage else 0,
     }
 
     return {
-        "report": report,
+        "report": investigation_report,
         "investigation_input": investigation_input,
     }
 
 
 def verify_node(state: InvestigationState) -> dict:
-    """Validate the report and preserve deterministic evidence."""
+    """Validate and normalize the investigation report."""
 
-    report = state["report"]
+    investigation_report = state["report"]
 
-    if not isinstance(report, dict):
+    if not isinstance(investigation_report, dict):
         raise RuntimeError(
             "Groq investigation report must be a JSON object."
         )
 
+    # Apply safe defaults for fields omitted by the LLM.
+    missing_model_fields = []
+
+    defaults = {
+        "recommended_checks": [],
+        "root_cause_confirmed": False,
+        "limitations": [],
+    }
+
+    for field, default_value in defaults.items():
+        if field not in investigation_report:
+            investigation_report[field] = default_value
+            missing_model_fields.append(field)
+
+    # Essential fields must still be present.
     required_keys = {
         "incident_summary",
         "observed_facts",
@@ -195,52 +239,127 @@ def verify_node(state: InvestigationState) -> dict:
         "limitations",
     }
 
-    missing = required_keys - report.keys()
+    missing = required_keys - investigation_report.keys()
 
     if missing:
         raise RuntimeError(
             f"Missing report fields: {sorted(missing)}"
         )
 
-    if not isinstance(report["root_cause_confirmed"], bool):
+    if not isinstance(investigation_report["incident_summary"], str):
+        raise RuntimeError("incident_summary must be a string.")
+
+    if not isinstance(
+        investigation_report["root_cause_confirmed"], bool
+    ):
         raise RuntimeError(
             "root_cause_confirmed must be a boolean."
         )
 
+    # Normalize report fields into lists.
     for field in [
-    "observed_facts",
-    "possible_causes",
-    "recommended_checks",
-    "limitations",
+        "observed_facts",
+        "possible_causes",
+        "recommended_checks",
+        "limitations",
     ]:
-        value = report[field]
+        value = investigation_report[field]
 
-    # Normalize a single string into a one-item list.
         if isinstance(value, str):
-            report[field] = [value]
+            investigation_report[field] = [value]
 
         elif not isinstance(value, list):
             raise RuntimeError(
                 f"{field} must be a list or string. "
                 f"Received: {repr(value)}"
             )
-    retrieved = state["retrieved_evidence"]
 
-    if (
-        retrieved["historical_incidents"]
-        and report["root_cause_confirmed"]
-    ):
-        raise RuntimeError(
-            "Root cause cannot be confirmed using historical "
-            "incidents alone. Verify against current evidence."
+    # Normalize possible causes for Streamlit compatibility.
+    normalized_causes = []
+
+    for cause in investigation_report["possible_causes"]:
+
+        if isinstance(cause, str):
+            cause = {
+                "hypothesis": cause,
+                "confidence": "Not assessed",
+                "supporting_evidence": [],
+                "missing_evidence": [],
+            }
+
+        elif isinstance(cause, dict):
+            cause = dict(cause)
+
+            if not isinstance(cause.get("hypothesis"), str):
+                raise RuntimeError(
+                    "Each possible cause must have a hypothesis string."
+                )
+
+            if not isinstance(cause.get("confidence"), str):
+                cause["confidence"] = "Not assessed"
+
+            cause.setdefault("supporting_evidence", [])
+            cause.setdefault("missing_evidence", [])
+
+        else:
+            raise RuntimeError(
+                "Each possible cause must be a string or JSON object."
+            )
+
+        # Validate evidence arrays.
+        for field in [
+            "supporting_evidence",
+            "missing_evidence",
+        ]:
+            value = cause[field]
+
+            if isinstance(value, str):
+                cause[field] = [value]
+
+            elif not isinstance(value, list):
+                raise RuntimeError(
+                    f"Possible cause {field} must be a list or string."
+                )
+
+        normalized_causes.append(cause)
+
+    investigation_report["possible_causes"] = normalized_causes
+
+    # Explain when safe defaults were applied.
+    if missing_model_fields:
+        investigation_report["limitations"].append(
+            "The AI response omitted these fields: "
+            + ", ".join(missing_model_fields)
+            + ". Safe default values were applied."
         )
 
-    report["incident_classification"] = state["classification"]
-    report["failure_injection_detected"] = state[
-        "failure_injection_detected"
-    ]
+    retrieved = state["retrieved_evidence"]
 
-    report["evidence_sources"] = {
+    # Historical evidence alone must never establish a root cause.
+    # Downgrade the AI's confirmation instead of crashing the workflow.
+    if (
+        retrieved["historical_incidents"]
+        and investigation_report["root_cause_confirmed"]
+    ):
+        investigation_report["root_cause_confirmed"] = False
+
+        investigation_report["limitations"].append(
+            "Root cause confirmation was withheld because "
+            "historical evidence was retrieved. Verify the "
+            "cause against direct evidence from the current incident."
+        )
+
+    # Preserve deterministic classification.
+    investigation_report["incident_classification"] = (
+        state["classification"]
+    )
+
+    investigation_report["failure_injection_detected"] = (
+        state["failure_injection_detected"]
+    )
+
+    # Attach evidence sources.
+    investigation_report["evidence_sources"] = {
         "current_logs": (
             ["Current incident stored evidence"]
             if state["current_logs"] else []
@@ -251,7 +370,7 @@ def verify_node(state: InvestigationState) -> dict:
         ],
     }
 
-    return {"report": report}
+    return {"report": investigation_report}
 
 
 def build_investigation_graph():

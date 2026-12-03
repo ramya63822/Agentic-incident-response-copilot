@@ -1,6 +1,6 @@
 
 import pytest
-
+from incident_copilot.investigation_graph import verify_node
 from incident_copilot import investigation_graph as graph_module
 
 
@@ -105,7 +105,7 @@ def test_verify_normalizes_string_limitations():
     ]
 
 
-def test_verify_rejects_root_cause_based_on_historical_context():
+def test_verify_downgrades_root_cause_based_on_historical_context():
     report = {
         "incident_summary": "Payment failure",
         "observed_facts": [],
@@ -115,21 +115,26 @@ def test_verify_rejects_root_cause_based_on_historical_context():
         "limitations": [],
     }
 
-    with pytest.raises(
-        RuntimeError,
-        match="historical incidents alone",
-    ):
-        graph_module.verify_node({
-            "report": report,
-            "classification": {
-                "classification": "operational_candidate"
-            },
-            "failure_injection_detected": False,
-            "current_logs": ["HTTP 500"],
-            "retrieved_evidence": {
-                "runbooks": [],
-                "historical_incidents": [
-                    {"source": "historical_incidents.json"}
-                ],
-            },
-        })
+    state = {
+        "report": report,
+        "retrieved_evidence": {
+            "historical_incidents": [
+                {"id": "INC-SAMPLE-001"}
+            ],
+            "runbooks": [],
+        },
+        "classification": {},
+        "failure_injection_detected": False,
+        "current_logs": [],
+    }
+
+    result = verify_node(state)
+    verified_report = result["report"]
+
+    assert verified_report["root_cause_confirmed"] is False
+
+    assert any(
+        "Root cause confirmation was withheld"
+        in limitation
+        for limitation in verified_report["limitations"]
+    )
