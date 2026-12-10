@@ -132,6 +132,82 @@ def get_detection_settings() -> DetectionSettings:
     )
 
 
+@dataclass(frozen=True)
+class RemediationSettings:
+    """Safety limits for simulated, human-approved remediation.
+
+    * ``approval_ttl_seconds`` - an approval must be executed within this
+      time, otherwise it expires and must be re-approved.
+    * ``action_cooldown_seconds`` - the same action is not executed against
+      the same target again within this period.
+    * ``max_executions_per_incident`` - executions allowed per incident.
+    * ``verification_window_seconds`` - log observation period after an
+      execution before recovery can be confirmed.
+    * ``verification_min_successes`` - successful requests required in
+      that window.
+    * ``verification_max_errors`` - service errors tolerated in that window.
+    * ``simulated_failure_actions`` - action ids whose simulated execution
+      should fail (demonstrates the failure path; empty by default).
+    """
+
+    approval_ttl_seconds: int = 900
+    action_cooldown_seconds: int = 120
+    max_executions_per_incident: int = 3
+    verification_window_seconds: int = 60
+    verification_min_successes: int = 3
+    verification_max_errors: int = 0
+    simulated_failure_actions: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in (
+            "approval_ttl_seconds",
+            "max_executions_per_incident",
+            "verification_window_seconds",
+            "verification_min_successes",
+        ):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1")
+        for name in ("action_cooldown_seconds", "verification_max_errors"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must not be negative")
+
+
+def get_remediation_settings() -> RemediationSettings:
+    """Build remediation settings from ``IRC_REMEDIATION_*`` variables."""
+    defaults = RemediationSettings()
+    failing = os.getenv("IRC_SIMULATE_REMEDIATION_FAILURE", "")
+    return RemediationSettings(
+        approval_ttl_seconds=_env_int(
+            "IRC_REMEDIATION_APPROVAL_TTL_SECONDS", defaults.approval_ttl_seconds
+        ),
+        action_cooldown_seconds=_env_int(
+            "IRC_REMEDIATION_COOLDOWN_SECONDS",
+            defaults.action_cooldown_seconds,
+            minimum=0,
+        ),
+        max_executions_per_incident=_env_int(
+            "IRC_REMEDIATION_MAX_EXECUTIONS",
+            defaults.max_executions_per_incident,
+        ),
+        verification_window_seconds=_env_int(
+            "IRC_VERIFICATION_WINDOW_SECONDS",
+            defaults.verification_window_seconds,
+        ),
+        verification_min_successes=_env_int(
+            "IRC_VERIFICATION_MIN_SUCCESSES",
+            defaults.verification_min_successes,
+        ),
+        verification_max_errors=_env_int(
+            "IRC_VERIFICATION_MAX_ERRORS",
+            defaults.verification_max_errors,
+            minimum=0,
+        ),
+        simulated_failure_actions=tuple(
+            item.strip() for item in failing.split(",") if item.strip()
+        ),
+    )
+
+
 def get_groq_model() -> str:
     """Return the configured Groq model name."""
     return os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)

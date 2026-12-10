@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Prototype incident-response copilot for a **simulated** payment service: a FastAPI service writes logs, a rule-based monitor turns repeated errors into incidents stored in SQLite, and a LangGraph workflow (classify → retrieve → investigate → verify) produces an LLM investigation report shown in Streamlit. It is diagnostic only: it must never perform or recommend automatic remediation, and LLM hypotheses are never treated as confirmed root causes.
+Prototype incident-response copilot for a **simulated** payment service: a FastAPI service writes logs, a rule-based monitor turns repeated errors into incidents stored in SQLite, and a LangGraph workflow (classify → retrieve → investigate → verify) produces an LLM investigation report shown in Streamlit. Remediation exists but is **simulated and human-gated**: allowlisted actions run only after explicit engineer approval and only against simulated components. Never add automatic (unapproved) remediation, never execute LLM-generated commands, never connect remediation to real infrastructure, and never treat LLM hypotheses as confirmed root causes.
 
 ## Commands (Windows PowerShell, project root, `.venv` active)
 
@@ -51,6 +51,16 @@ Data flows through files under `data/`, with paths derived from each module's `B
    - `investigation_engine.investigate_incident(incident, allow_fallback=True)` (used by the dashboard) returns `build_fallback_report` output when an `InvestigationError` occurs; default `False` keeps raising.
 
 When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grounding.py`, and `report_view.py` in sync. `report_view.py` renders inside `st.expander`, so it must not use nested expanders.
+
+5. **Simulated remediation**:
+   - **Allowlist and handlers.** `remediation_catalog.CATALOG` is the allowlist. Each action has a `simulated_environment.ACTION_HANDLERS` entry, which only updates the `simulated_components` table. `test_remediation_safety.py` asserts the handler keys equal the catalog keys and AST-scans the remediation files for subprocess, network or eval use.
+   - **Recommendations.** `remediation_engine.recommend_remediations` selects actions only by the rule-based technical category, adding the runner-up category when the classification is ambiguous. Report text is context only.
+   - **Lifecycle:**
+     - `approve_remediation` / `reject_remediation`: approval requires `confirm=True`, and High risk needs a justification. Recommendations are recomputed server-side.
+     - `execute_remediation`: requires an unexpired approval, an open incident and an allowlisted target. It applies a cooldown and a per-incident limit, claims the record with an atomic `approved -> executing` update, and records handler errors as `execution_failed`.
+     - `verify_remediation`: combines simulated health with service log lines in the latest window after execution. A `recovered` result moves the incident to `Mitigated`; resolving stays human.
+   - **Storage and settings.** Data lives in migration 3 tables (`remediation_actions`, `remediation_verifications`, `simulated_components`) plus `incident_events`. Limits come from `config.get_remediation_settings()` (`IRC_REMEDIATION_*`, `IRC_VERIFICATION_*`).
+   - **Dashboard.** `remediation_view.render_remediation_panel` renders inside the incident expander, so no nested expanders.
 
 ## Testing conventions
 

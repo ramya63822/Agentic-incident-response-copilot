@@ -49,6 +49,45 @@ def test_legacy_database_is_upgraded_without_data_loss(tmp_path, monkeypatch):
     assert row["occurrence_count"] == 1
 
 
+def test_remediation_migration_preserves_existing_incidents(tmp_path, monkeypatch):
+    path = tmp_path / "v2.db"
+    monkeypatch.setattr(db, "DB_PATH", path)
+    # Build a database at schema version 2 with existing data.
+    with db.transaction() as conn:
+        db.applied_versions(conn)
+        for version, description, migrate in db.MIGRATIONS[:2]:
+            migrate(conn)
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (?, ?, 't')",
+                (version, description),
+            )
+        conn.execute(
+            "INSERT INTO incidents (service, title, severity, status, error_count,"
+            " first_seen, last_seen, evidence_json, created_at, updated_at)"
+            " VALUES ('payment-api', 'Kept', 'High', 'Acknowledged', 3, 't1',"
+            " 't2', '[\"line\"]', 't1', 't2')"
+        )
+        conn.execute(
+            "INSERT INTO incident_events (incident_id, event_type, actor,"
+            " created_at) VALUES (1, 'note', 'alice', 't3')"
+        )
+
+    assert db.run_migrations() == [3]
+
+    with db.transaction() as conn:
+        incident = conn.execute("SELECT * FROM incidents").fetchone()
+        events = conn.execute("SELECT COUNT(*) FROM incident_events").fetchone()[0]
+        tables = {
+            row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+    assert (incident["title"], incident["status"]) == ("Kept", "Acknowledged")
+    assert events == 1
+    assert {"remediation_actions", "remediation_verifications",
+            "simulated_components"} <= tables
+
+
 def test_migrations_are_idempotent(isolated_db):
     assert db.run_migrations() == []
     assert db.current_schema_version() == max(v for v, _, _ in db.MIGRATIONS)

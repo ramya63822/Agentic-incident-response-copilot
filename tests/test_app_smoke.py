@@ -116,3 +116,72 @@ def test_dashboard_renders_grounded_report(isolated_db, recent_incident_log, fal
         assert "Check pool saturation." in code  # cited runbook excerpt
         assert "Rule-Based Candidate Causes (deterministic)" in headings
         assert any("Supported by current logs" in s.value for s in app.success)
+
+
+ACTION = "recover_database_connectivity"
+
+
+def _dashboard_with_engineer():
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    app.run()
+    incident_id = incident_store.list_incidents()[0]["id"]
+    app.sidebar.text_input[0].input("alice").run()
+    return app, incident_id
+
+
+def test_dashboard_shows_simulated_remediation_recommendation(
+    isolated_db, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    app.run()
+
+    assert not app.exception
+    text = " ".join(m.value for m in app.markdown)
+    assert "Remediation (simulated, approval required)" in text
+    assert "Recover database connectivity (simulated)" in text
+    assert "Expected outcome:" in text and "Risks:" in text
+    assert any("Risk: Medium" in w.value for w in app.warning)
+
+
+def test_dashboard_approval_requires_confirmation(isolated_db, recent_incident_log):
+    from incident_copilot import remediation_engine
+
+    app, incident_id = _dashboard_with_engineer()
+
+    app.button(
+        key=f"FormSubmitter:remediation_form_{incident_id}_{ACTION}-Approve"
+    ).click().run()
+
+    assert not app.exception
+    assert any("Explicit confirmation" in e.value for e in app.error)
+    assert remediation_engine.list_remediations(incident_id) == []
+
+
+def test_dashboard_approve_execute_verify_flow(isolated_db, recent_incident_log):
+    from incident_copilot import remediation_engine
+
+    app, incident_id = _dashboard_with_engineer()
+
+    app.checkbox(key=f"remediation_confirm_{incident_id}_{ACTION}").check()
+    app.button(
+        key=f"FormSubmitter:remediation_form_{incident_id}_{ACTION}-Approve"
+    ).click().run()
+    [record] = remediation_engine.list_remediations(incident_id)
+    assert record["status"] == "approved"
+    assert record["decided_by"] == "alice"
+
+    app.button(key=f"remediation_execute_{record['id']}").click().run()
+    record = remediation_engine.get_remediation(record["id"])
+    assert record["status"] == "executed"
+    assert record["execution_result"]["simulated"] is True
+
+    app.button(key=f"remediation_verify_{record['id']}").click().run()
+
+    assert not app.exception
+    record = remediation_engine.get_remediation(record["id"])
+    # The only log lines predate execution, so recovery is not yet proven.
+    assert [v["status"] for v in record["verifications"]] == ["pending"]
+    assert any("Pending" in i.value for i in app.info)
+    events = [e["event_type"] for e in incident_store.list_incident_events(incident_id)]
+    assert {"remediation_approved", "remediation_executed",
+            "remediation_verification"} <= set(events)

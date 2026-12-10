@@ -34,6 +34,7 @@ from report_view import (
     render_investigation_report,
     render_technical_classification,
 )
+from remediation_view import render_remediation_panel
 
 
 # ==================================================
@@ -531,6 +532,18 @@ if incidents:
 
                 render_investigation_report(report)
 
+            # --------------------------------------
+            # Simulated remediation (approval required)
+            # --------------------------------------
+
+            st.divider()
+
+            render_remediation_panel(
+                saved,
+                st.session_state.get("engineer_name", ""),
+                report,
+            )
+
 
 else:
 
@@ -705,6 +718,8 @@ st.markdown(
     - **AI investigation:** Compare possible causes against retrieved evidence.
     - **Report generation:** Present findings, uncertainty, and next steps.
     - **Agent orchestration:** Coordinate investigation steps using LangGraph.
+    - **Simulated remediation:** Engineer-approved, allowlisted actions on
+      simulated components, with log-based recovery verification.
     - **Evaluation:** Test the system against incidents with known causes.
     """
 )

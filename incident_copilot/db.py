@@ -153,9 +153,75 @@ def _migration_2_lifecycle_and_correlation(
     )
 
 
+def _migration_3_simulated_remediation(connection: sqlite3.Connection) -> None:
+    """Approval-gated simulated remediation and its verification history.
+
+    Additive only: new tables and indexes; existing rows are untouched.
+    """
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS remediation_actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            incident_id INTEGER NOT NULL
+                REFERENCES incidents(id) ON DELETE CASCADE,
+            action_id TEXT NOT NULL,
+            target TEXT NOT NULL,
+            risk_level TEXT NOT NULL,
+            status TEXT NOT NULL,
+            recommendation_json TEXT NOT NULL DEFAULT '{}',
+            decided_by TEXT NOT NULL,
+            decided_at TEXT NOT NULL,
+            decision_note TEXT NOT NULL DEFAULT '',
+            executed_by TEXT,
+            executed_at TEXT,
+            execution_result_json TEXT,
+            verification_status TEXT,
+            verified_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS remediation_verifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            remediation_id INTEGER NOT NULL
+                REFERENCES remediation_actions(id) ON DELETE CASCADE,
+            status TEXT NOT NULL,
+            checked_by TEXT NOT NULL,
+            checked_at TEXT NOT NULL,
+            details_json TEXT NOT NULL DEFAULT '{}'
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS simulated_components (
+            name TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL,
+            restart_count INTEGER NOT NULL DEFAULT 0,
+            last_action TEXT,
+            last_action_at TEXT,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_remediation_actions_incident "
+        "ON remediation_actions(incident_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_remediation_verifications_remediation "
+        "ON remediation_verifications(remediation_id)"
+    )
+
+
 MIGRATIONS: tuple[tuple[int, str, Callable[[sqlite3.Connection], None]], ...] = (
     (1, "base incidents table", _migration_1_base_schema),
     (2, "lifecycle, deduplication and correlation", _migration_2_lifecycle_and_correlation),
+    (3, "simulated remediation, approvals and verification", _migration_3_simulated_remediation),
 )
 
 

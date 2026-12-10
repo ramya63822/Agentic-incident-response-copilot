@@ -2,7 +2,7 @@
 
 An AI-assisted incident investigation prototype for a simulated payment service. The project detects recurring application errors, stores incident evidence, retrieves operational knowledge, and uses an LLM to prepare structured investigation reports for engineer review.
 
-> **Project scope:** This is a development/portfolio prototype running against a simulated payment service and sample operational knowledge. It does not make production changes, restart services, roll back deployments, or automatically remediate incidents.
+> **Project scope:** This is a development/portfolio prototype running against a simulated payment service and sample operational knowledge. It does not make production changes, restart real services, roll back deployments, or remediate anything automatically. Its remediation workflow runs only predefined **simulated** actions, and only after an engineer explicitly approves each one.
 
 ## What it does
 
@@ -12,6 +12,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 - **Classifies incidents technically:** A deterministic, rule-based classifier assigns a failure category (payment, database, dependency timeout, authentication, rate limiting, application server, network, resource exhaustion, or unknown) with affected service, severity, a heuristic confidence, and the supporting log lines. This is separate from the existing evidence-provenance label (simulated / operational candidate / mixed).
 - **Persists, deduplicates and correlates incidents:** Incident records and evidence are stored in SQLite with versioned, backward-compatible migrations. Repeat detections with the same fingerprint (service + technical category) are merged into the open incident; incidents on the same service close together in time share a correlation ID.
 - **Supports human-in-the-loop response:** Engineers acknowledge, assign, annotate, mitigate, and resolve incidents from the dashboard. Status changes follow validated transitions and are recorded with the engineer's name in an incident timeline. Automatic recovery only closes incidents nobody has acknowledged.
+- **Offers safe, simulated remediation:** For each incident, a deterministic engine recommends actions from a fixed allowlist (restart the payment service, recover database connectivity, recover an upstream dependency), labelled with risk, reason, expected outcome, risks and supporting log lines. An engineer must explicitly approve an action before it runs. It then runs only against simulated components, and recovery is verified against the service logs written afterwards. Approvals, rejections, executions and verifications are stored in SQLite and in the incident timeline.
 - **Retrieves operational context with metadata:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors. Knowledge chunks are tagged with failure categories, services, titles and sections. Retrieval searches runbooks and historical incidents separately, filters out chunks tagged for a different category or service, and boosts matching ones. Every retrieved item carries a citation id and source attribution.
 - **Runs an orchestrated investigation:** LangGraph coordinates four sequential stages: classification, evidence retrieval, LLM investigation, and report verification.
 - **Generates evidence-grounded investigation reports:** A Groq-hosted LLM receives the current incident evidence, deterministic classification, and retrieved context, each item labelled with a citation id (`LOG-n`, `RB-n`, `HI-n`). Deterministic verification then checks every observed fact and hypothesis against the cited evidence, separates observed facts, rule-based candidate causes and AI-generated hypotheses, and only allows a confirmed root cause when a high-confidence hypothesis cites current-log evidence and no historical incident was involved.
@@ -55,6 +56,10 @@ An AI-assisted incident investigation prototype for a simulated payment service.
                             |
                             v
                  Streamlit incident dashboard
+                            |
+                            v
+         Remediation engine (allowlisted, simulated)
+   recommend -> engineer approval -> execute -> verify recovery
 ```
 
 ### LangGraph investigation stages
@@ -69,7 +74,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
    - missing evidence (per technical category, plus what the AI lists) and system-detected limitations are listed explicitly;
    - deterministic classifications, rule-based candidate causes and attributed evidence sources are attached by code, not by the model.
 
-Historical incidents and runbooks are context for an investigation; they are not proof of the current incident's root cause. Findings are presented for human review. The prototype does not perform automatic production remediation.
+Historical incidents and runbooks are context for an investigation; they are not proof of the current incident's root cause. Findings are presented for human review. Investigation output never triggers remediation: the remediation engine below selects actions from its own allowlist and runs nothing without engineer approval.
 
 ## Technology stack
 
@@ -91,6 +96,7 @@ Historical incidents and runbooks are context for an investigation; they are not
 incident-response-copilot-starter/
 ├── app.py                         # Streamlit dashboard
 ├── report_view.py                 # Dashboard rendering of classifications and reports
+├── remediation_view.py            # Dashboard remediation panel (approve/execute/verify)
 ├── payment_api.py                 # Simulated payment-service API
 ├── traffic_simulator.py           # Generates normal and failure traffic
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
@@ -108,6 +114,9 @@ incident-response-copilot-starter/
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
 │   ├── evidence_retriever.py      # Query construction, metadata filtering, citations
 │   ├── grounding.py               # Evidence grounding and root-cause verification
+│   ├── remediation_catalog.py     # Allowlist of simulated remediation actions
+│   ├── remediation_engine.py      # Recommendations, approval, execution, verification
+│   ├── simulated_environment.py   # Simulated components the actions operate on
 │   ├── vector_store.py            # ChromaDB and embedding operations
 │   ├── document_processor.py      # Knowledge chunking, front matter and section metadata
 │   ├── log_parser.py              # Log parsing and analysis
@@ -185,6 +194,13 @@ Thresholds are read from environment variables (or `.env`). Defaults reproduce t
 | `IRC_LLM_TIMEOUT_SECONDS` | 30 | Timeout for each Groq request |
 | `IRC_LLM_MAX_ATTEMPTS` | 2 | Attempts for timeouts, rate limits, server errors and malformed JSON |
 | `IRC_LLM_RETRY_BACKOFF_SECONDS` | 1 | Linear back-off between transport retries |
+| `IRC_REMEDIATION_APPROVAL_TTL_SECONDS` | 900 | An approval must be executed within this time |
+| `IRC_REMEDIATION_COOLDOWN_SECONDS` | 120 | Minimum gap between runs of the same action on the same target |
+| `IRC_REMEDIATION_MAX_EXECUTIONS` | 3 | Remediation executions allowed per incident |
+| `IRC_VERIFICATION_WINDOW_SECONDS` | 60 | Log observation window before recovery can be confirmed |
+| `IRC_VERIFICATION_MIN_SUCCESSES` | 3 | Successful requests required in that window |
+| `IRC_VERIFICATION_MAX_ERRORS` | 0 | Errors or slow requests tolerated in that window |
+| `IRC_SIMULATE_REMEDIATION_FAILURE` | (empty) | Comma-separated action ids whose simulated run should fail (demo of the failure path) |
 
 ### Build or refresh the knowledge base
 
@@ -244,7 +260,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **200 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, and headless Streamlit smoke tests including report rendering. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
+The latest recorded full-suite run completed with **260 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
 
 ## Investigation report contents
 
@@ -263,6 +279,43 @@ The generated report is structured around:
 
 A model-generated hypothesis is not automatically a confirmed root cause. Engineers should compare each hypothesis with current incident evidence and perform any operational action through their normal review and approval process.
 
+## Simulated remediation
+
+Each incident in the dashboard has a **Remediation (simulated, approval required)** panel.
+
+1. **Recommend.** The engine picks actions from a fixed allowlist by the incident's rule-based technical category:
+
+   | Category | Action | Simulated target | Base risk |
+   |---|---|---|---|
+   | payment, application server, resource exhaustion | Restart payment service | `payment-api` | Medium |
+   | database | Recover database connectivity | `payment-db` | Medium |
+   | dependency timeout, network | Recover upstream dependency connection | a dependency named in the logs and on the allowlist (`fraud-check`) | Low |
+   | authentication, rate limiting, unknown | none: manual investigation | – | – |
+
+   Each recommendation shows the action, reason, expected outcome, risks, preconditions, rollback note and supporting log lines. Risk is raised one level when the classification is ambiguous or low-confidence, when the action comes from the runner-up category, and when the same action has already failed for this incident. High-risk actions need a written justification. An AI report is shown as context (related hypotheses, root-cause status) but never selects an action, a target or a command.
+2. **Approve or reject.** The engineer named in the sidebar must tick an explicit confirmation. The engine recomputes the recommendation server-side, so only an action recommended for that incident can be approved. Approving acknowledges an `Active` incident.
+3. **Execute.** Only an approved, unexpired action on an open incident can run, once. Runs are limited by the cooldown and the per-incident limit. The run calls a fixed Python handler that updates a row in the `simulated_components` table. No shell command, process, network call or real infrastructure is involved. Failures are recorded as `execution_failed`.
+4. **Verify.** Verification combines the simulated component health with the real payment-API log lines from the latest observation window after execution. Errors or slow requests mean *not recovered*. Enough successful requests over a full window mean *recovered*, which moves the incident to `Mitigated`. Otherwise the result is *pending* or *inconclusive* and can be re-checked. Resolving the incident stays a human decision.
+
+Every step is stored in `remediation_actions` / `remediation_verifications` (schema migration 3, additive only) and in the incident timeline.
+
+**Demo.**
+
+1. Run `python traffic_simulator.py --scenario db_timeout` until an incident appears.
+2. Enter your name in the sidebar, then approve and execute *Recover database connectivity*.
+3. The simulated action does not change the payment-API process or stop the simulator's injected failures. While they continue, **Verify recovery** correctly reports *not recovered*.
+4. Stop the simulator (Ctrl+C) and send only successful requests for a little over a minute:
+
+   ```powershell
+   1..15 | ForEach-Object {
+       Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/payments `
+           -ContentType 'application/json' -Body '{"amount": 10}' | Out-Null
+       Start-Sleep -Seconds 5
+   }
+   ```
+
+5. Click **Verify recovery** again. Once a full window contains no errors, the result is *recovered*.
+
 ## Current limitations and scope
 
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
@@ -271,8 +324,10 @@ A model-generated hypothesis is not automatically a confirmed root cause. Engine
 - Retrieval relevance has only been checked manually on the small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
 - Current monitoring is log/rule based. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
 - Technical classification uses keyword/field rules. Its confidence value is a transparent heuristic (evidence coverage, margin over the runner-up category, rule strength), not a calibrated probability, and it has not been validated against labelled production incidents.
-- The system generates diagnostic recommendations but does not automatically execute remediation, deployment rollback, service restart, or configuration changes.
-- Human approval/rejection records and persistent engineer review notes are not yet part of the implemented workflow.
+- Remediation is simulated end to end. Actions update simulated component state in SQLite; they do not restart the FastAPI process, change configuration or contact any infrastructure, and nothing runs without an engineer's approval. The action catalog, risk levels and category mapping are hand-written for this prototype and have not been validated against real incidents.
+- Recovery verification relies on the payment-API log file and a simulated health flag. A "recovered" result means the logs in the observation window met the configured thresholds. It does not prove the action caused the recovery: stopping the failure injection has the same effect.
+- Engineer identity is the free-text name typed in the sidebar; there is no authentication or role-based authorisation for approvals.
+- Investigation reports are kept only in the Streamlit session and are not persisted.
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.
 
 ## Security notes
@@ -280,7 +335,7 @@ A model-generated hypothesis is not automatically a confirmed root cause. Engine
 - Store API credentials in `.env` or your deployment platform's secret manager.
 - Do not commit `.env`, local databases, vector-store data, or private logs.
 - Use synthetic or sanitized logs when sharing project examples.
-- Keep any remediation actions under explicit engineer control.
+- Keep any remediation actions under explicit engineer control. Remediation here is limited to an allowlist of simulated handlers; never wire LLM output to command execution or real infrastructure.
 
 ## License
 
