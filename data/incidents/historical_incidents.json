@@ -9,6 +9,22 @@
       "Payment endpoint returned HTTP 500",
       "Latency increased before request failures"
     ],
-    "resolution": "An engineer confirmed pool exhaustion and applied an approved configuration fix."
+    "resolution": "An engineer confirmed pool exhaustion and applied an approved configuration fix.",
+    "categories": ["database_failure", "resource_exhaustion"],
+    "service": "payment-api"
+  },
+  {
+    "incident_id": "INC-SAMPLE-002",
+    "title": "Payment API fraud-check dependency timeouts",
+    "summary": "A fictional test incident where payment requests failed with HTTP 504 while waiting for an upstream fraud-check service.",
+    "known_cause": "For the sample scenario, the fraud-check dependency was overloaded and responded slower than the client timeout.",
+    "evidence": [
+      "Log lines reporting the upstream fraud-check dependency timed out",
+      "Payment endpoint returned HTTP 504",
+      "Dependency latency close to the client timeout"
+    ],
+    "resolution": "An engineer confirmed the dependency overload with the owning team, who scaled the service after review.",
+    "categories": ["dependency_timeout"],
+    "service": "payment-api"
   }
 ]

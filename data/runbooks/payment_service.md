@@ -1,3 +1,7 @@
+---
+categories: payment_failure, database_failure, resource_exhaustion, application_server_failure
+services: payment-api
+---
 # Payment Service Runbook (Sample)
 
 This is fictional sample content for development and testing.

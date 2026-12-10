@@ -30,54 +30,10 @@ from incident_copilot.investigation_engine import (
     investigate_incident,
 )
 
-
-def render_technical_classification(technical: dict) -> None:
-    """Show the deterministic technical classification and its evidence."""
-    category = technical.get("category") or technical.get(
-        "primary_category", "unknown"
-    )
-    st.markdown(
-        f"**Technical classification (rule-based):** `{category}`"
-    )
-
-    col1, col2, col3 = st.columns(3)
-    col1.metric("Affected service", technical.get("affected_service", "unknown"))
-    col2.metric("Category severity", technical.get("severity", "Unknown"))
-    col3.metric(
-        "Rule confidence",
-        f"{technical.get('confidence', 'none')} "
-        f"({technical.get('confidence_score', 0):.2f})",
-    )
-
-    if technical.get("ambiguous"):
-        st.warning("Evidence matches several categories; treat as ambiguous.")
-
-    if technical.get("affected_dependencies"):
-        st.write(
-            "**Affected dependencies:** "
-            + ", ".join(technical["affected_dependencies"])
-        )
-
-    if technical.get("symptoms"):
-        st.write(
-            "**Symptoms:** "
-            + ", ".join(
-                f"{item['symptom']} ({item['count']})"
-                for item in technical["symptoms"]
-            )
-        )
-
-    st.caption(technical.get("explanation", ""))
-    st.caption(
-        "Confidence is a rule-based heuristic, not a calibrated probability."
-    )
-
-    evidence = technical.get("supporting_evidence", [])
-
-    if evidence:
-        st.markdown("**Supporting evidence for this category**")
-        for line in evidence:
-            st.code(line, language="text")
+from report_view import (
+    render_investigation_report,
+    render_technical_classification,
+)
 
 
 # ==================================================
@@ -537,15 +493,23 @@ if incidents:
                         "the incident. Please wait..."
                     ):
 
-                        report = investigate_incident(saved)
+                        report = investigate_incident(
+                            saved, allow_fallback=True
+                        )
 
                         st.session_state[
                             "investigation_reports"
                         ][incident_id] = report
 
-                    st.success(
-                        "AI investigation completed successfully!"
-                    )
+                    if report.get("llm", {}).get("status") == "unavailable":
+                        st.warning(
+                            "AI investigation unavailable; showing "
+                            "deterministic findings only."
+                        )
+                    else:
+                        st.success(
+                            "AI investigation completed successfully!"
+                        )
 
                 except Exception as error:
 
@@ -565,128 +529,7 @@ if incidents:
 
                 st.divider()
 
-                st.markdown("## AI Investigation Report")
-
-                # Incident summary
-                st.markdown("### Incident Summary")
-
-                st.write(
-                    report["incident_summary"]
-                )
-
-                # Observed facts
-                st.markdown("### Observed Facts")
-
-                for fact in report["observed_facts"]:
-                    st.write(f"- {fact}")
-
-                # Possible causes
-                st.markdown("### Possible Root Causes")
-
-                if report["possible_causes"]:
-
-                    for index, cause in enumerate(
-                        report["possible_causes"],
-                        start=1,
-                    ):
-
-                        st.markdown(
-                            f"#### Hypothesis {index}: "
-                            f"{cause['hypothesis']}"
-                        )
-
-                        st.write(
-                            f"**Confidence:** {cause['confidence']}"
-                        )
-
-                        st.markdown("**Supporting Evidence**")
-
-                        for evidence in cause[
-                            "supporting_evidence"
-                        ]:
-                            st.write(f"- {evidence}")
-
-                        st.markdown("**Missing Evidence**")
-
-                        for evidence in cause[
-                            "missing_evidence"
-                        ]:
-                            st.write(f"- {evidence}")
-
-                        st.divider()
-
-                else:
-                    st.info(
-                        "The AI did not identify any possible causes."
-                    )
-
-                technical_report = report.get(
-                    "technical_classification"
-                )
-
-                if technical_report:
-                    st.markdown("### Technical Classification")
-                    render_technical_classification(technical_report)
-
-                # Recommended checks
-                st.markdown(
-                    "### Recommended Diagnostic Checks"
-                )
-
-                for check in report["recommended_checks"]:
-                    st.write(f"- {check}")
-
-                # Root cause status
-                st.markdown("### Root Cause Assessment")
-
-                if report["root_cause_confirmed"]:
-
-                    st.success(
-                        "The AI report indicates a confirmed root cause. "
-                        "Verify the supporting evidence before acting."
-                    )
-
-                else:
-
-                    st.warning(
-                        "Root cause is not confirmed. "
-                        "Further investigation is required."
-                    )
-
-                # Limitations
-                st.markdown(
-                    "### Investigation Limitations"
-                )
-
-                for limitation in report["limitations"]:
-                    st.write(f"- {limitation}")
-
-                # Evidence sources
-                st.markdown("### Evidence Sources")
-
-                sources = report["evidence_sources"]
-
-                st.markdown("**Current incident logs**")
-                for source in sources["current_logs"]:
-                    st.write(f"- {source}")
-
-                st.markdown("**Runbooks**")
-                for source in sources["runbooks"]:
-                    st.write(f"- {source}")
-
-                st.markdown("**Historical incidents**")
-                for source in sources["historical_incidents"]:
-                    st.write(f"- {source}")
-
-                # Model information
-                st.divider()
-
-                usage = report.get("usage", {})
-
-                st.caption(
-                    f"Model: {report.get('model', 'Unknown')} | "
-                    f"Tokens used: {usage.get('total_tokens', 'Unknown')}"
-                )
+                render_investigation_report(report)
 
 
 else:

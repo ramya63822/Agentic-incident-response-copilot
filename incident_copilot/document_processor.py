@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 
@@ -16,6 +17,60 @@ HISTORICAL_INCIDENTS_FILE = (
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 120
 
+FRONT_MATTER_DELIMITER = "---"
+HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
+
+
+def parse_front_matter(text: str) -> tuple[dict[str, str], str]:
+    """Split an optional ``---`` key: value header from Markdown text.
+
+    Only simple ``key: value`` lines are supported. Returns the metadata
+    and the body without the header (so chunk content is unaffected).
+    """
+    lines = text.lstrip().splitlines()
+    if not lines or lines[0].strip() != FRONT_MATTER_DELIMITER:
+        return {}, text
+
+    metadata: dict[str, str] = {}
+    for end, line in enumerate(lines[1:], start=1):
+        if line.strip() == FRONT_MATTER_DELIMITER:
+            body = "\n".join(lines[end + 1:])
+            return metadata, body
+        if ":" in line:
+            key, value = line.split(":", 1)
+            metadata[key.strip().lower()] = value.strip()
+
+    # No closing delimiter: treat the whole file as body.
+    return {}, text
+
+
+def split_tags(value) -> list[str]:
+    """Normalise comma-separated or list tags to a clean list."""
+    if value is None:
+        return []
+    items = value if isinstance(value, list) else str(value).split(",")
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def encode_tags(tags: list[str]) -> str:
+    """Encode tags for ChromaDB metadata, which only accepts scalars."""
+    return ",".join(tags)
+
+
+def section_for_chunk(body: str, chunk: str) -> str | None:
+    """Return the nearest Markdown heading at or before the chunk."""
+    position = body.find(chunk)
+    if position == -1:
+        return None
+    end = position + min(len(chunk), 1)
+    section = None
+    for match in HEADING_PATTERN.finditer(body):
+        if match.start() <= position or match.start() < end:
+            section = match.group(2)
+        else:
+            break
+    return section
+
 
 def load_documents() -> list[dict]:
     """Load runbooks and historical incidents."""
@@ -23,14 +78,22 @@ def load_documents() -> list[dict]:
 
     # Load Markdown runbooks.
     if RUNBOOK_DIR.exists():
-        for path in RUNBOOK_DIR.glob("*.md"):
-            content = path.read_text(encoding="utf-8").strip()
+        for path in sorted(RUNBOOK_DIR.glob("*.md")):
+            front_matter, body = parse_front_matter(
+                path.read_text(encoding="utf-8")
+            )
+            content = body.strip()
 
             if content:
+                title_match = HEADING_PATTERN.search(content)
                 documents.append({
                     "source": path.name,
                     "content": content,
                     "type": "runbook",
+                    "title": front_matter.get("title")
+                    or (title_match.group(2) if title_match else path.stem),
+                    "categories": split_tags(front_matter.get("categories")),
+                    "services": split_tags(front_matter.get("services")),
                 })
 
     # Load historical incident records.
@@ -61,6 +124,11 @@ def load_documents() -> list[dict]:
                 "type": "historical_incident",
                 "incident_id": str(
                     incident.get("incident_id", "unknown")
+                ),
+                "title": str(incident.get("title", "")),
+                "categories": split_tags(incident.get("categories")),
+                "services": split_tags(
+                    incident.get("services") or incident.get("service")
                 ),
             })
 
@@ -158,6 +226,21 @@ def build_chunks() -> list[dict]:
 
             if "incident_id" in document:
                 metadata["incident_id"] = document["incident_id"]
+
+            # Optional retrieval metadata (ChromaDB rejects None values).
+            if document.get("title"):
+                metadata["title"] = document["title"]
+
+            if document.get("categories"):
+                metadata["categories"] = encode_tags(document["categories"])
+
+            if document.get("services"):
+                metadata["services"] = encode_tags(document["services"])
+
+            if document["type"] == "runbook":
+                section = section_for_chunk(document["content"], content)
+                if section:
+                    metadata["section"] = section
 
             chunks.append({
                 "id": chunk_id,

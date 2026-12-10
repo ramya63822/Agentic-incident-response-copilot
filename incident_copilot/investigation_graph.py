@@ -1,16 +1,40 @@
+"""LangGraph incident investigation: classify -> retrieve -> investigate -> verify.
 
-import os
+The LLM never has the last word. ``verify_node`` deterministically:
+
+* validates the report structure (original contract, unchanged);
+* grounds observed facts and hypotheses in cited evidence
+  (see :mod:`incident_copilot.grounding`);
+* separates observed facts, rule-based candidate causes and AI hypotheses;
+* withholds root-cause confirmation unless a high-confidence hypothesis cites
+  current-log evidence and no historical incident was retrieved;
+* lists missing evidence and system-detected limitations.
+
+LLM failures raise typed :class:`InvestigationError` subclasses (all
+``RuntimeError``); :func:`build_fallback_report` produces a clearly-labelled
+deterministic report when the LLM cannot be used.
+"""
+
+import inspect
 import json
+import os
+import time
 from typing import TypedDict
 
+import groq
 from dotenv import load_dotenv
 from groq import Groq
 from langgraph.graph import StateGraph, START, END
 
+from incident_copilot import grounding
 from incident_copilot.config import DEFAULT_GROQ_MODEL
 from incident_copilot.incident_classifier import classify_incident
 from incident_copilot.technical_classifier import classify_technical
-from incident_copilot.evidence_retriever import retrieve_evidence
+from incident_copilot.evidence_retriever import (
+    build_retrieval_query,
+    normalize_log_message,
+    retrieve_evidence,
+)
 
 
 load_dotenv()
@@ -21,6 +45,11 @@ You are an AI Incident Response Copilot.
 
 Investigate incidents using current logs, runbooks,
 historical incidents, and deterministic classification.
+
+Every evidence item you receive has a citation id:
+- LOG-n: a line from the current incident logs (primary evidence)
+- RB-n: a runbook excerpt (guidance, not proof)
+- HI-n: a historical incident excerpt (context, not proof)
 
 Rules:
 - observed_facts must always be a JSON array.
@@ -33,6 +62,9 @@ Rules:
 - Current logs are primary evidence.
 - Runbooks provide guidance, not proof.
 - Historical incidents provide context, not proof.
+- Every observed fact MUST cite the LOG ids it is based on.
+  Do not state facts that no LOG line shows.
+- Cite only ids that appear in the input. Never invent ids.
 - Identify missing evidence.
 - Respect the deterministic classification.
 - incident_classification describes evidence provenance (simulated or not);
@@ -42,11 +74,17 @@ Rules:
   If its confidence is low or it is ambiguous, say so in limitations.
 - Treat reason=simulated_failure as intentional failure injection.
 - Never recommend automatic production changes.
-- Never confirm a root cause without direct evidence.
+- Never confirm a root cause without direct evidence from LOG lines.
+- A historical incident can never confirm the current root cause.
+
+Each observed_facts item MUST be a JSON object containing:
+- statement: string
+- evidence_ids: JSON array of LOG ids
 
 Each possible_causes item MUST be a JSON object containing:
 - hypothesis: string
-- confidence: string
+- confidence: "High", "Medium", "Low" or "Not assessed"
+- evidence_ids: JSON array of cited ids (LOG, RB or HI)
 - supporting_evidence: JSON array
 - missing_evidence: JSON array
 
@@ -71,6 +109,35 @@ root_cause_confirmed must always be a boolean.
 Use empty arrays when no findings are available.
 """
 
+DEFAULT_LLM_MAX_ATTEMPTS = 2
+DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
+DEFAULT_LLM_RETRY_BACKOFF_SECONDS = 1.0
+RETRIEVAL_TOP_K = 3
+
+# Transient transport errors worth retrying.
+RETRYABLE_API_ERRORS = (
+    groq.APITimeoutError,
+    groq.APIConnectionError,
+    groq.RateLimitError,
+    groq.InternalServerError,
+)
+
+
+class InvestigationError(RuntimeError):
+    """Base class for investigation failures shown to engineers."""
+
+
+class MissingAPIKeyError(InvestigationError):
+    """The Groq API key is not configured."""
+
+
+class LLMUnavailableError(InvestigationError):
+    """The LLM could not be reached (timeouts, connection, auth, rate limit)."""
+
+
+class LLMResponseError(InvestigationError):
+    """The LLM responded, but not with a usable JSON report."""
+
 
 class InvestigationState(TypedDict, total=False):
     incident: dict
@@ -80,9 +147,33 @@ class InvestigationState(TypedDict, total=False):
     technical_classification: dict
     query: str
     retrieved_evidence: dict
+    retrieval_error: str
     investigation_input: dict
     report: dict
     error: str
+
+
+def _env_number(name: str, default: float, minimum: float, cast=float):
+    """Read a numeric setting through ``os.getenv`` (mockable in tests)."""
+    raw = os.getenv(name, None)
+    if raw is None or not str(raw).strip():
+        return cast(default)
+    try:
+        value = cast(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
+
+
+def _empty_retrieval(query: str = "") -> dict:
+    return {"query": query, "runbooks": [], "historical_incidents": []}
+
+
+# --------------------------------------------------------------------------
+# Nodes
+# --------------------------------------------------------------------------
 
 
 def classify_node(state: InvestigationState) -> dict:
@@ -115,25 +206,146 @@ def _category_hint(technical_classification: dict | None) -> str:
     return category.replace("_", " ")
 
 
+def _call_retriever(query: str, top_k: int, **filters) -> dict:
+    """Call ``retrieve_evidence`` passing only the filters it supports.
+
+    Keeps custom or test retrievers with the original
+    ``(query, top_k)`` signature working.
+    """
+    parameters = inspect.signature(retrieve_evidence).parameters
+    accepts_kwargs = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
+    supported = {
+        key: value
+        for key, value in filters.items()
+        if accepts_kwargs or key in parameters
+    }
+    return retrieve_evidence(query=query, top_k=top_k, **supported)
+
+
 def retrieve_node(state: InvestigationState) -> dict:
-    """Retrieve runbooks and historical incidents."""
+    """Retrieve runbooks and historical incidents.
+
+    Retrieval failures do not abort the investigation; they are recorded and
+    reported as limitations.
+    """
 
     incident = state["incident"]
+    technical = state.get("technical_classification")
 
-    query = " ".join([
-        str(incident.get("title", "")),
-        str(incident.get("service", "")),
-        str(incident.get("description", "")),
-        _category_hint(state.get("technical_classification")),
-        " ".join(state["current_logs"]),
-    ])
+    query = build_retrieval_query(incident, state["current_logs"], technical)
+    if not query:
+        query = _category_hint(technical) or "incident investigation"
 
-    evidence = retrieve_evidence(query=query, top_k=3)
+    try:
+        evidence = _call_retriever(
+            query,
+            RETRIEVAL_TOP_K,
+            category=(technical or {}).get("category"),
+            service=incident.get("service"),
+        )
+    except Exception as exc:  # noqa: BLE001 - any store failure is non-fatal
+        return {
+            "query": query,
+            "retrieved_evidence": _empty_retrieval(query),
+            "retrieval_error": f"{type(exc).__name__}: {exc}",
+        }
 
     return {
         "query": query,
         "retrieved_evidence": evidence,
     }
+
+
+def _context_items(catalog: list[dict], kind: str) -> list[dict]:
+    """Present retrieved items of one kind to the LLM with citation ids."""
+    entries = [entry for entry in catalog if entry["kind"] == kind]
+    return [
+        {
+            "id": entry["id"],
+            "source": entry["source"],
+            "section": entry.get("section"),
+            "incident_id": entry.get("incident_id"),
+            "content": entry["text"],
+        }
+        for entry in entries
+    ]
+
+
+def _request_report(client, model: str, investigation_input: dict) -> tuple[dict, object, int]:
+    """Call Groq with retries; return (report, response, attempts)."""
+    max_attempts = int(_env_number(
+        "IRC_LLM_MAX_ATTEMPTS", DEFAULT_LLM_MAX_ATTEMPTS, 1, int
+    ))
+    timeout = _env_number(
+        "IRC_LLM_TIMEOUT_SECONDS", DEFAULT_LLM_TIMEOUT_SECONDS, 1
+    )
+    backoff = _env_number(
+        "IRC_LLM_RETRY_BACKOFF_SECONDS", DEFAULT_LLM_RETRY_BACKOFF_SECONDS, 0
+    )
+
+    messages = [
+        {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+        {
+            "role": "user",
+            "content": (
+                "Investigate this incident and return JSON:\n"
+                + json.dumps(investigation_input, ensure_ascii=False)
+            ),
+        },
+    ]
+
+    last_error: InvestigationError | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                response_format={"type": "json_object"},
+                temperature=0.2,
+                timeout=timeout,
+            )
+        except RETRYABLE_API_ERRORS as exc:
+            last_error = LLMUnavailableError(
+                f"Groq request failed ({type(exc).__name__}) after "
+                f"{attempt} attempt(s)."
+            )
+            if attempt < max_attempts and backoff:
+                time.sleep(backoff * attempt)
+            continue
+        except groq.AuthenticationError as exc:
+            raise LLMUnavailableError(
+                "Groq rejected the API key. Check GROQ_API_KEY."
+            ) from exc
+        except groq.APIError as exc:
+            raise LLMUnavailableError(
+                f"Groq request failed ({type(exc).__name__})."
+            ) from exc
+
+        response_text = response.choices[0].message.content
+
+        if not response_text:
+            last_error = LLMResponseError("Groq returned an empty response.")
+            continue
+
+        try:
+            report = json.loads(response_text)
+        except json.JSONDecodeError:
+            last_error = LLMResponseError("Groq returned invalid JSON.")
+            continue
+
+        if not isinstance(report, dict):
+            last_error = LLMResponseError(
+                "Groq investigation report must be a JSON object."
+            )
+            continue
+
+        return report, response, attempt
+
+    assert last_error is not None
+    raise last_error
 
 
 def investigate_node(state: InvestigationState) -> dict:
@@ -143,10 +355,11 @@ def investigate_node(state: InvestigationState) -> dict:
     model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
 
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY is missing.")
+        raise MissingAPIKeyError("GROQ_API_KEY is missing.")
 
     incident = state["incident"]
-    retrieved = state["retrieved_evidence"]
+    retrieved = state.get("retrieved_evidence") or _empty_retrieval()
+    catalog = grounding.build_evidence_catalog(state["current_logs"], retrieved)
 
     investigation_input = {
         "current_incident": {
@@ -162,57 +375,28 @@ def investigate_node(state: InvestigationState) -> dict:
         "failure_injection_detected": state[
             "failure_injection_detected"
         ],
-        "current_log_evidence": state["current_logs"],
-        "runbook_context": retrieved["runbooks"],
-        "historical_incident_context": retrieved[
-            "historical_incidents"
+        "current_log_evidence": [
+            {"id": entry["id"], "line": entry["text"]}
+            for entry in catalog if entry["kind"] == grounding.KIND_LOG
         ],
+        "runbook_context": _context_items(catalog, grounding.KIND_RUNBOOK),
+        "historical_incident_context": _context_items(
+            catalog, grounding.KIND_HISTORICAL
+        ),
         "investigation_instruction": (
             "Respect the deterministic classification. "
             "Distinguish simulated and non-simulated evidence. "
             "Use historical incidents only as context. "
+            "Cite evidence ids for every fact and hypothesis. "
             "Do not confirm a root cause without direct evidence."
         ),
     }
 
     client = Groq(api_key=api_key)
 
-    response = client.chat.completions.create(
-        model=model,
-        messages=[
-            {
-                "role": "system",
-                "content": SYSTEM_INSTRUCTIONS,
-            },
-            {
-                "role": "user",
-                "content": (
-                    "Investigate this incident and return JSON:\n"
-                    + json.dumps(
-                        investigation_input,
-                        ensure_ascii=False,
-                    )
-                ),
-            },
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.2,
+    investigation_report, response, attempts = _request_report(
+        client, model, investigation_input
     )
-
-    response_text = response.choices[0].message.content
-
-    if not response_text:
-        raise RuntimeError("Groq returned an empty response.")
-
-    try:
-        investigation_report = json.loads(response_text)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("Groq returned invalid JSON.") from exc
-
-    if not isinstance(investigation_report, dict):
-        raise RuntimeError(
-            "Groq investigation report must be a JSON object."
-        )
 
     usage = response.usage
 
@@ -222,6 +406,11 @@ def investigate_node(state: InvestigationState) -> dict:
         "completion_tokens": usage.completion_tokens if usage else 0,
         "total_tokens": usage.total_tokens if usage else 0,
     }
+    investigation_report["llm"] = {
+        "status": "completed",
+        "model": model,
+        "attempts": attempts,
+    }
 
     return {
         "report": investigation_report,
@@ -229,8 +418,80 @@ def investigate_node(state: InvestigationState) -> dict:
     }
 
 
+def _system_limitations(
+    state: InvestigationState,
+    catalog: list[dict],
+    retrieved: dict,
+    unsupported: list[dict],
+    hypotheses: list[dict],
+) -> list[str]:
+    """Limitations detected by the system rather than stated by the model."""
+    notes: list[str] = []
+    if not state.get("current_logs"):
+        notes.append("No current log evidence was available; findings cannot be grounded.")
+    if state.get("retrieval_error"):
+        notes.append(
+            "Knowledge retrieval failed "
+            f"({state['retrieval_error']}); no runbook or historical context was used."
+        )
+    elif not retrieved.get("runbooks") and not retrieved.get("historical_incidents"):
+        notes.append("No relevant runbook or historical incident was retrieved.")
+    elif not retrieved.get("runbooks"):
+        notes.append("No relevant runbook was retrieved.")
+    for source_type in retrieved.get("filters_relaxed", []) or []:
+        notes.append(
+            f"No {source_type.replace('_', ' ')} matched the incident's "
+            "category/service tags; unfiltered results were used."
+        )
+    if unsupported:
+        notes.append(
+            f"{len(unsupported)} model claim(s) had no valid supporting "
+            "evidence and were excluded from observed facts."
+        )
+    invalid = sorted({
+        i
+        for h in hypotheses
+        for i in h.get("invalid_evidence_ids", [])
+    })
+    if invalid:
+        notes.append(
+            "The model cited evidence ids that do not exist: "
+            + ", ".join(invalid)
+            + "."
+        )
+    weak = [h for h in hypotheses if h["grounding"] != grounding.GROUNDING_LOG]
+    if weak:
+        notes.append(
+            f"{len(weak)} hypothesis(es) are not supported by current-log "
+            "evidence; their confidence was capped at Low."
+        )
+    if state.get("failure_injection_detected"):
+        notes.append(
+            "Evidence contains intentional simulated failures "
+            "(reason=simulated_failure)."
+        )
+    notes.append(
+        "Hypotheses are AI-generated and must be verified by an engineer."
+    )
+    return notes
+
+
+def _attribution(entry: dict) -> dict:
+    """Source reference shown to engineers for a catalog entry."""
+    return {
+        "citation_id": entry["id"],
+        "source": entry["source"],
+        "title": entry.get("title"),
+        "section": entry.get("section"),
+        "incident_id": entry.get("incident_id"),
+        "chunk_index": entry.get("chunk_index"),
+        "relevance_score": entry.get("relevance_score"),
+        "excerpt": entry["text"][:300],
+    }
+
+
 def verify_node(state: InvestigationState) -> dict:
-    """Validate and normalize the investigation report."""
+    """Validate, ground and normalize the investigation report."""
 
     investigation_report = state["report"]
 
@@ -298,56 +559,27 @@ def verify_node(state: InvestigationState) -> dict:
                 f"Received: {repr(value)}"
             )
 
-    # Normalize possible causes for Streamlit compatibility.
-    normalized_causes = []
+    retrieved = state.get("retrieved_evidence") or _empty_retrieval()
+    current_logs = state.get("current_logs") or []
+    catalog = grounding.build_evidence_catalog(current_logs, retrieved)
+    technical = state.get("technical_classification")
 
-    for cause in investigation_report["possible_causes"]:
+    # Ground hypotheses (also validates their structure).
+    hypotheses = grounding.ground_hypotheses(
+        investigation_report["possible_causes"], catalog
+    )
+    investigation_report["possible_causes"] = hypotheses
 
-        if isinstance(cause, str):
-            cause = {
-                "hypothesis": cause,
-                "confidence": "Not assessed",
-                "supporting_evidence": [],
-                "missing_evidence": [],
-            }
+    # Ground observed facts; unsupported claims are separated out.
+    facts, unsupported = grounding.ground_observed_facts(
+        investigation_report["observed_facts"], catalog
+    )
+    investigation_report["observed_facts"] = facts
+    investigation_report["unsupported_claims"] = unsupported
 
-        elif isinstance(cause, dict):
-            cause = dict(cause)
-
-            if not isinstance(cause.get("hypothesis"), str):
-                raise RuntimeError(
-                    "Each possible cause must have a hypothesis string."
-                )
-
-            if not isinstance(cause.get("confidence"), str):
-                cause["confidence"] = "Not assessed"
-
-            cause.setdefault("supporting_evidence", [])
-            cause.setdefault("missing_evidence", [])
-
-        else:
-            raise RuntimeError(
-                "Each possible cause must be a string or JSON object."
-            )
-
-        # Validate evidence arrays.
-        for field in [
-            "supporting_evidence",
-            "missing_evidence",
-        ]:
-            value = cause[field]
-
-            if isinstance(value, str):
-                cause[field] = [value]
-
-            elif not isinstance(value, list):
-                raise RuntimeError(
-                    f"Possible cause {field} must be a list or string."
-                )
-
-        normalized_causes.append(cause)
-
-    investigation_report["possible_causes"] = normalized_causes
+    investigation_report["rule_based_causes"] = grounding.rule_based_causes(
+        technical, catalog
+    )
 
     # Explain when safe defaults were applied.
     if missing_model_fields:
@@ -357,21 +589,18 @@ def verify_node(state: InvestigationState) -> dict:
             + ". Safe default values were applied."
         )
 
-    retrieved = state["retrieved_evidence"]
+    # Historical evidence or unsupported claims must never establish a root
+    # cause. Downgrade the AI's confirmation instead of crashing the workflow.
+    verification = grounding.verify_root_cause(
+        investigation_report["root_cause_confirmed"],
+        hypotheses,
+        historical_retrieved=bool(retrieved.get("historical_incidents")),
+    )
+    investigation_report["root_cause_verification"] = verification
 
-    # Historical evidence alone must never establish a root cause.
-    # Downgrade the AI's confirmation instead of crashing the workflow.
-    if (
-        retrieved["historical_incidents"]
-        and investigation_report["root_cause_confirmed"]
-    ):
+    if verification["model_claimed"] and not verification["confirmed"]:
         investigation_report["root_cause_confirmed"] = False
-
-        investigation_report["limitations"].append(
-            "Root cause confirmation was withheld because "
-            "historical evidence was retrieved. Verify the "
-            "cause against direct evidence from the current incident."
-        )
+        investigation_report["limitations"].extend(verification["reasons"])
 
     # Preserve deterministic classification.
     investigation_report["incident_classification"] = (
@@ -381,8 +610,6 @@ def verify_node(state: InvestigationState) -> dict:
     investigation_report["failure_injection_detected"] = (
         state["failure_injection_detected"]
     )
-
-    technical = state.get("technical_classification")
 
     if technical:
         investigation_report["technical_classification"] = technical
@@ -399,19 +626,102 @@ def verify_node(state: InvestigationState) -> dict:
                 "ambiguous; confirm the failure category manually."
             )
 
-    # Attach evidence sources.
+    investigation_report["missing_evidence"] = grounding.detect_missing_evidence(
+        technical, catalog, hypotheses
+    )
+    investigation_report["system_limitations"] = _system_limitations(
+        state, catalog, retrieved, unsupported, hypotheses
+    )
+
+    # Attach evidence sources with citation ids and attribution.
+    by_kind = {kind: [] for kind in grounding.ID_PREFIX}
+    for entry in catalog:
+        by_kind[entry["kind"]].append(entry)
+
     investigation_report["evidence_sources"] = {
-        "current_logs": (
-            ["Current incident stored evidence"]
-            if state["current_logs"] else []
-        ),
-        "runbooks": retrieved["runbooks"],
-        "historical_incidents": retrieved[
-            "historical_incidents"
+        "current_logs": [
+            {"citation_id": entry["id"], "line": entry["text"]}
+            for entry in by_kind[grounding.KIND_LOG]
         ],
+        "runbooks": [
+            _attribution(entry) for entry in by_kind[grounding.KIND_RUNBOOK]
+        ],
+        "historical_incidents": [
+            _attribution(entry) for entry in by_kind[grounding.KIND_HISTORICAL]
+        ],
+    }
+    investigation_report["retrieval"] = {
+        "query": state.get("query") or retrieved.get("query", ""),
+        "filters": retrieved.get("filters", {}),
+        "filters_relaxed": retrieved.get("filters_relaxed", []),
+        "filtered_out": retrieved.get("filtered_out", 0),
+        "error": state.get("retrieval_error"),
     }
 
     return {"report": investigation_report}
+
+
+# --------------------------------------------------------------------------
+# Deterministic fallback
+# --------------------------------------------------------------------------
+
+
+def build_fallback_report(state: InvestigationState, error: Exception) -> dict:
+    """Produce a deterministic, clearly-labelled report without the LLM.
+
+    ``state`` must already contain classification and retrieval results.
+    Observed facts are built directly from log lines, so they are grounded
+    by construction. No hypotheses are generated and no root cause is
+    confirmed.
+    """
+    catalog = grounding.build_evidence_catalog(
+        state.get("current_logs") or [], state.get("retrieved_evidence")
+    )
+
+    grouped: dict[str, list[str]] = {}
+    for entry in catalog:
+        if entry["kind"] == grounding.KIND_LOG:
+            message = normalize_log_message(entry["text"]) or entry["text"]
+            grouped.setdefault(message, []).append(entry["id"])
+
+    facts = [
+        {
+            "statement": f"Logs show: {message} ({len(ids)} occurrence(s)).",
+            "evidence_ids": ids,
+        }
+        for message, ids in grouped.items()
+    ]
+
+    checks = [
+        f"Review {entry['source']}"
+        + (f" - {entry['section']}" if entry.get("section") else "")
+        + f" [{entry['id']}]"
+        for entry in catalog
+        if entry["kind"] == grounding.KIND_RUNBOOK
+    ]
+
+    report = {
+        "incident_summary": (
+            f"AI investigation unavailable ({error}). "
+            "Showing deterministic findings only."
+        ),
+        "observed_facts": facts,
+        "possible_causes": [],
+        "recommended_checks": checks,
+        "root_cause_confirmed": False,
+        "limitations": [
+            "No AI hypotheses were generated because the LLM was unavailable."
+        ],
+        "model": None,
+        "usage": {},
+        "llm": {
+            "status": "unavailable",
+            "error": str(error),
+            "error_type": type(error).__name__,
+        },
+    }
+
+    return verify_node({**state, "report": report})["report"]
 
 
 def build_investigation_graph():

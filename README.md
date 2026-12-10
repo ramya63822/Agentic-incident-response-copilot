@@ -12,9 +12,10 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 - **Classifies incidents technically:** A deterministic, rule-based classifier assigns a failure category (payment, database, dependency timeout, authentication, rate limiting, application server, network, resource exhaustion, or unknown) with affected service, severity, a heuristic confidence, and the supporting log lines. This is separate from the existing evidence-provenance label (simulated / operational candidate / mixed).
 - **Persists, deduplicates and correlates incidents:** Incident records and evidence are stored in SQLite with versioned, backward-compatible migrations. Repeat detections with the same fingerprint (service + technical category) are merged into the open incident; incidents on the same service close together in time share a correlation ID.
 - **Supports human-in-the-loop response:** Engineers acknowledge, assign, annotate, mitigate, and resolve incidents from the dashboard. Status changes follow validated transitions and are recorded with the engineer's name in an incident timeline. Automatic recovery only closes incidents nobody has acknowledged.
-- **Retrieves operational context:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors.
+- **Retrieves operational context with metadata:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors. Knowledge chunks are tagged with failure categories, services, titles and sections. Retrieval searches runbooks and historical incidents separately, filters out chunks tagged for a different category or service, and boosts matching ones. Every retrieved item carries a citation id and source attribution.
 - **Runs an orchestrated investigation:** LangGraph coordinates four sequential stages: classification, evidence retrieval, LLM investigation, and report verification.
-- **Generates investigation reports:** A Groq-hosted LLM receives the current incident evidence, deterministic classification, and retrieved context to produce a structured report for engineer review.
+- **Generates evidence-grounded investigation reports:** A Groq-hosted LLM receives the current incident evidence, deterministic classification, and retrieved context, each item labelled with a citation id (`LOG-n`, `RB-n`, `HI-n`). Deterministic verification then checks every observed fact and hypothesis against the cited evidence, separates observed facts, rule-based candidate causes and AI-generated hypotheses, and only allows a confirmed root cause when a high-confidence hypothesis cites current-log evidence and no historical incident was involved.
+- **Degrades safely when the LLM is unavailable:** Missing API keys, timeouts, rate limits and malformed responses produce clear errors; transient failures and malformed JSON are retried. The dashboard then shows a clearly-labelled deterministic report (log facts, rule-based causes, runbook references) instead of failing.
 - **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, and AI investigation report view.
 
 ## Architecture
@@ -59,9 +60,14 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 ### LangGraph investigation stages
 
 1. **Classify** — applies the deterministic provenance classifier (checks for the `reason=simulated_failure` marker) and the rule-based technical classifier. The technical category is added to the retrieval query and LLM input, and is attached to the report by code rather than by the model.
-2. **Retrieve** — builds a query from the incident details and current logs, then retrieves relevant runbook and historical-incident chunks from ChromaDB.
-3. **Investigate** — sends the incident, classification, current logs, and retrieved context to the configured Groq model and parses its JSON response.
-4. **Verify** — checks required report fields and data types, normalizes `possible_causes` for the dashboard, records investigation limitations, and attaches classification and evidence-source information.
+2. **Retrieve** — builds a focused query (incident title and service, technical category and its description, symptoms, and de-duplicated log messages with timestamps, request ids, UUIDs and amounts removed), then retrieves runbook and historical-incident chunks filtered and ranked by category and service. Retrieval failures are recorded as limitations instead of aborting the investigation.
+3. **Investigate** — sends the incident, classifications, citation-labelled log lines and retrieved context to the configured Groq model, with a per-request timeout and retries, and parses its JSON response.
+4. **Verify** — checks required report fields and data types, then grounds the report:
+   - observed facts must cite valid evidence ids (a transparent word-overlap match against log lines is the fallback); facts without support move to `unsupported_claims`;
+   - each AI hypothesis is labelled `log_supported`, `context_only` or `unsupported`; hypotheses not supported by current logs have their confidence capped at Low, and invented citation ids are reported;
+   - root-cause confirmation is withheld unless a High-confidence hypothesis cites current-log evidence and no historical incident was retrieved;
+   - missing evidence (per technical category, plus what the AI lists) and system-detected limitations are listed explicitly;
+   - deterministic classifications, rule-based candidate causes and attributed evidence sources are attached by code, not by the model.
 
 Historical incidents and runbooks are context for an investigation; they are not proof of the current incident's root cause. Findings are presented for human review. The prototype does not perform automatic production remediation.
 
@@ -84,6 +90,7 @@ Historical incidents and runbooks are context for an investigation; they are not
 ```text
 incident-response-copilot-starter/
 ├── app.py                         # Streamlit dashboard
+├── report_view.py                 # Dashboard rendering of classifications and reports
 ├── payment_api.py                 # Simulated payment-service API
 ├── traffic_simulator.py           # Generates normal and failure traffic
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
@@ -99,9 +106,10 @@ incident-response-copilot-starter/
 │   ├── incident_store.py          # Incident persistence, deduplication, lifecycle
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
-│   ├── evidence_retriever.py      # Retrieval interface
+│   ├── evidence_retriever.py      # Query construction, metadata filtering, citations
+│   ├── grounding.py               # Evidence grounding and root-cause verification
 │   ├── vector_store.py            # ChromaDB and embedding operations
-│   ├── document_processor.py      # Knowledge-document chunking
+│   ├── document_processor.py      # Knowledge chunking, front matter and section metadata
 │   ├── log_parser.py              # Log parsing and analysis
 │   ├── monitor.py                 # Reads logs and invokes detection
 │   ├── schemas.py                 # Shared data structures
@@ -174,10 +182,13 @@ Thresholds are read from environment variables (or `.env`). Defaults reproduce t
 | `IRC_CORRELATION_WINDOW_SECONDS` | 300 | Time window for correlating incidents on one service |
 | `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines stored per incident |
 | `IRC_DB_PATH` | `data/incidents.db` | SQLite database location |
+| `IRC_LLM_TIMEOUT_SECONDS` | 30 | Timeout for each Groq request |
+| `IRC_LLM_MAX_ATTEMPTS` | 2 | Attempts for timeouts, rate limits, server errors and malformed JSON |
+| `IRC_LLM_RETRY_BACKOFF_SECONDS` | 1 | Linear back-off between transport retries |
 
 ### Build or refresh the knowledge base
 
-Run this when adding or changing runbooks or historical-incident documents:
+Run this when adding or changing runbooks or historical-incident documents, and once after updating to this version (chunks now carry category, service and section metadata):
 
 ```powershell
 python rebuild_knowledge_base.py
@@ -233,21 +244,22 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **117 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, and a headless Streamlit smoke test. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
+The latest recorded full-suite run completed with **200 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, and headless Streamlit smoke tests including report rendering. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
 
 ## Investigation report contents
 
 The generated report is structured around:
 
 - Incident summary
-- Observed facts from current logs
-- Possible root-cause hypotheses
-- Supporting and missing evidence for hypotheses
+- Observed facts, each with the `LOG`/`RB`/`HI` evidence it cites, plus claims excluded for lack of evidence
+- Rule-based candidate causes from the deterministic technical classifier
+- AI-generated hypotheses with grounding status, adjusted and original model confidence, cited evidence, and missing evidence
 - Recommended diagnostic checks
-- Root-cause confirmation status
-- Investigation limitations
-- Deterministic provenance classification, rule-based technical classification, and evidence-source details
-- Model and token-usage metadata when returned by the API
+- Root-cause verification: whether the model claimed a root cause, whether it was accepted, and why
+- Missing evidence (system- and AI-identified)
+- Model-stated limitations and system-detected limitations
+- Deterministic provenance classification, rule-based technical classification, and attributed evidence sources (file, section or incident id, chunk, relevance, retrieval filters)
+- Model, token-usage and LLM status metadata (attempts, or the reason the deterministic fallback was used)
 
 A model-generated hypothesis is not automatically a confirmed root cause. Engineers should compare each hypothesis with current incident evidence and perform any operational action through their normal review and approval process.
 
@@ -255,7 +267,8 @@ A model-generated hypothesis is not automatically a confirmed root cause. Engine
 
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
 - The knowledge base contains project runbooks and historical examples. Retrieved historical incidents provide context, not proof.
-- LLM output can be incomplete or incorrect; the verification node validates structure and records limitations, but it does not establish that every diagnosis is factually correct.
+- LLM output can be incomplete or incorrect. Grounding checks that cited evidence exists and that facts relate to log lines; it does not prove that a statement correctly interprets that evidence. The word-overlap fallback can accept loosely related statements or reject correct paraphrases.
+- Retrieval relevance has only been checked manually on the small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
 - Current monitoring is log/rule based. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
 - Technical classification uses keyword/field rules. Its confidence value is a transparent heuristic (evidence coverage, margin over the runner-up category, rule strength), not a calibrated probability, and it has not been validated against labelled production incidents.
 - The system generates diagnostic recommendations but does not automatically execute remediation, deployment rollback, service restart, or configuration changes.

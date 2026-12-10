@@ -68,8 +68,14 @@ def search_knowledge(
     top_k: int = 3,
     max_per_source: int = 2,
     max_distance: float = 0.75,
+    source_type: str | None = None,
 ) -> list[dict]:
-    """Retrieve relevant and diverse knowledge chunks."""
+    """Retrieve relevant and diverse knowledge chunks.
+
+    ``source_type`` (``"runbook"`` or ``"historical_incident"``) restricts the
+    search with a ChromaDB metadata filter. Diversity is enforced per
+    document: per runbook file, and per historical incident id.
+    """
 
     if not query.strip():
         raise ValueError("Query cannot be empty")
@@ -93,10 +99,16 @@ def search_knowledge(
         normalize_embeddings=True,
     ).tolist()
 
+    query_options = {}
+
+    if source_type is not None:
+        query_options["where"] = {"type": source_type}
+
     results = collection.query(
         query_embeddings=[query_embedding],
         n_results=min(count, max(top_k * 3, top_k)),
         include=["documents", "metadatas", "distances"],
+        **query_options,
     )
 
     retrieved = []
@@ -112,9 +124,16 @@ def search_knowledge(
 
         source = metadata["source"]
 
-        source_counts.setdefault(source, 0)
+        # Historical incidents share one file; diversify per incident.
+        document_key = (
+            f'{source}:{metadata["incident_id"]}'
+            if metadata.get("incident_id")
+            else source
+        )
 
-        if source_counts[source] >= max_per_source:
+        source_counts.setdefault(document_key, 0)
+
+        if source_counts[document_key] >= max_per_source:
             continue
 
         retrieved.append({
@@ -125,7 +144,7 @@ def search_knowledge(
             "distance": distance,
         })
 
-        source_counts[source] += 1
+        source_counts[document_key] += 1
 
         if len(retrieved) >= top_k:
             break
