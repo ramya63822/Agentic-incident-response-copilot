@@ -7,7 +7,9 @@ from dotenv import load_dotenv
 from groq import Groq
 from langgraph.graph import StateGraph, START, END
 
+from incident_copilot.config import DEFAULT_GROQ_MODEL
 from incident_copilot.incident_classifier import classify_incident
+from incident_copilot.technical_classifier import classify_technical
 from incident_copilot.evidence_retriever import retrieve_evidence
 
 
@@ -33,6 +35,11 @@ Rules:
 - Historical incidents provide context, not proof.
 - Identify missing evidence.
 - Respect the deterministic classification.
+- incident_classification describes evidence provenance (simulated or not);
+  technical_classification describes the failure category. They are
+  independent: a simulated failure still has a technical category.
+- Use the rule-based technical_classification as a starting signal, not proof.
+  If its confidence is low or it is ambiguous, say so in limitations.
 - Treat reason=simulated_failure as intentional failure injection.
 - Never recommend automatic production changes.
 - Never confirm a root cause without direct evidence.
@@ -70,6 +77,7 @@ class InvestigationState(TypedDict, total=False):
     current_logs: list[str]
     failure_injection_detected: bool
     classification: dict
+    technical_classification: dict
     query: str
     retrieved_evidence: dict
     investigation_input: dict
@@ -83,6 +91,7 @@ def classify_node(state: InvestigationState) -> dict:
     logs = state["current_logs"]
 
     classification = classify_incident(logs)
+    technical_classification = classify_technical(logs)
 
     failure_injection = any(
         "reason=simulated_failure" in line.lower()
@@ -91,8 +100,19 @@ def classify_node(state: InvestigationState) -> dict:
 
     return {
         "classification": classification,
+        "technical_classification": technical_classification,
         "failure_injection_detected": failure_injection,
     }
+
+
+def _category_hint(technical_classification: dict | None) -> str:
+    """Turn the technical category into retrieval-friendly words."""
+    if not technical_classification:
+        return ""
+    category = technical_classification.get("category", "unknown")
+    if category == "unknown":
+        return ""
+    return category.replace("_", " ")
 
 
 def retrieve_node(state: InvestigationState) -> dict:
@@ -104,6 +124,7 @@ def retrieve_node(state: InvestigationState) -> dict:
         str(incident.get("title", "")),
         str(incident.get("service", "")),
         str(incident.get("description", "")),
+        _category_hint(state.get("technical_classification")),
         " ".join(state["current_logs"]),
     ])
 
@@ -119,7 +140,7 @@ def investigate_node(state: InvestigationState) -> dict:
     """Investigate using Groq and retrieved evidence."""
 
     api_key = os.getenv("GROQ_API_KEY")
-    model = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
 
     if not api_key:
         raise RuntimeError("GROQ_API_KEY is missing.")
@@ -135,6 +156,9 @@ def investigate_node(state: InvestigationState) -> dict:
             "severity": incident.get("severity", "Unknown"),
         },
         "incident_classification": state["classification"],
+        "technical_classification": state.get(
+            "technical_classification", {}
+        ),
         "failure_injection_detected": state[
             "failure_injection_detected"
         ],
@@ -357,6 +381,23 @@ def verify_node(state: InvestigationState) -> dict:
     investigation_report["failure_injection_detected"] = (
         state["failure_injection_detected"]
     )
+
+    technical = state.get("technical_classification")
+
+    if technical:
+        investigation_report["technical_classification"] = technical
+
+        if technical.get("category") == "unknown":
+            investigation_report["limitations"].append(
+                "Rule-based technical classification could not identify "
+                "a failure category; manual triage is required."
+            )
+        elif technical.get("ambiguous") or technical.get("confidence") == "low":
+            investigation_report["limitations"].append(
+                "Rule-based technical classification "
+                f"'{technical.get('category')}' has low confidence or is "
+                "ambiguous; confirm the failure category manually."
+            )
 
     # Attach evidence sources.
     investigation_report["evidence_sources"] = {

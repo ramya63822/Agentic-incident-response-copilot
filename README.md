@@ -8,7 +8,8 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 
 - **Simulates a payment service:** A FastAPI application exposes payment endpoints and controlled failure scenarios for testing.
 - **Generates service traffic:** A traffic simulator sends normal and failing requests so monitoring and investigation can be exercised without a production system.
-- **Detects recurring errors:** A rule-based monitor parses application logs and raises an incident when it detects at least three errors within a 60-second window.
+- **Detects incidents from multiple signals:** A rule-based monitor parses application logs and evaluates three signals: an error burst (by default 3+ errors within 60 seconds, the original rule), a latency breach (repeated requests above a latency threshold), and a failed-request error rate. All thresholds are configurable.
+- **Classifies incidents technically:** A deterministic, rule-based classifier assigns a failure category (payment, database, dependency timeout, authentication, rate limiting, application server, network, resource exhaustion, or unknown) with affected service, severity, a heuristic confidence, and the supporting log lines. This is separate from the existing evidence-provenance label (simulated / operational candidate / mixed).
 - **Persists incident history:** Incident records and their available evidence are stored in SQLite. The Streamlit dashboard displays recent, active, and recovered incidents.
 - **Retrieves operational context:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors.
 - **Runs an orchestrated investigation:** LangGraph coordinates four sequential stages: classification, evidence retrieval, LLM investigation, and report verification.
@@ -56,7 +57,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 
 ### LangGraph investigation stages
 
-1. **Classify** — applies the project's deterministic log classifier and checks for the `reason=simulated_failure` marker.
+1. **Classify** — applies the deterministic provenance classifier (checks for the `reason=simulated_failure` marker) and the rule-based technical classifier. The technical category is added to the retrieval query and LLM input, and is attached to the report by code rather than by the model.
 2. **Retrieve** — builds a query from the incident details and current logs, then retrieves relevant runbook and historical-incident chunks from ChromaDB.
 3. **Investigate** — sends the incident, classification, current logs, and retrieved context to the configured Groq model and parses its JSON response.
 4. **Verify** — checks required report fields and data types, normalizes `possible_causes` for the dashboard, records investigation limitations, and attaches classification and evidence-source information.
@@ -89,7 +90,10 @@ incident-response-copilot-starter/
 ├── .env.example                   # Environment-variable template, if present
 ├── incident_copilot/
 │   ├── incident_detector.py       # Repeated-error detection rules
-│   ├── incident_classifier.py     # Deterministic incident classification
+│   ├── incident_classifier.py     # Evidence-provenance classification (simulated vs. other)
+│   ├── technical_classifier.py    # Rule-based technical failure categories
+│   ├── signal_detector.py         # Multi-signal detection (errors, latency, error rate)
+│   ├── log_events.py              # Structured log-line parsing
 │   ├── incident_store.py          # SQLite incident persistence
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
@@ -151,6 +155,22 @@ GROQ_MODEL=openai/gpt-oss-20b
 
 `GROQ_MODEL` is optional; the investigation module defaults to `openai/gpt-oss-20b` when it is not set. Keep `.env` private and do not commit API keys to Git.
 
+### Detection settings (optional)
+
+Thresholds are read from environment variables (or `.env`). Defaults reproduce the original behaviour.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IRC_ERROR_THRESHOLD` | 3 | Errors needed for the error-burst signal |
+| `IRC_ERROR_WINDOW_SECONDS` | 60 | Sliding window for all signals |
+| `IRC_LOOKBACK_SECONDS` | 60 | How far back the dashboard reads live logs |
+| `IRC_LATENCY_THRESHOLD_MS` | 1000 | Latency treated as slow |
+| `IRC_LATENCY_BREACH_COUNT` | 3 | Slow requests needed for the latency signal |
+| `IRC_ERROR_RATE_THRESHOLD` | 0.5 | Failed-request ratio for the error-rate signal |
+| `IRC_ERROR_RATE_MIN_REQUESTS` | 6 | Minimum requests before error rate is evaluated |
+| `IRC_RECOVERY_AFTER_SECONDS` | 30 | Quiet period before active incidents auto-recover |
+| `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines kept per detected incident |
+
 ### Build or refresh the knowledge base
 
 Run this when adding or changing runbooks or historical-incident documents:
@@ -179,6 +199,17 @@ python -m uvicorn payment_api:app --reload
 python traffic_simulator.py
 ```
 
+The default pattern is five successful requests followed by three intentional failures. Choose a different simulated failure mode with `--scenario`:
+
+```powershell
+python traffic_simulator.py --scenario db_timeout          # database timeouts (HTTP 500)
+python traffic_simulator.py --scenario dependency_failure  # upstream dependency timeouts (HTTP 504)
+python traffic_simulator.py --scenario latency_spike       # slow but successful requests
+python traffic_simulator.py --scenario mixed --count 40    # rotate scenarios each cycle
+```
+
+Every injected failure is logged with `reason=simulated_failure` and a `scenario=` field. The latency spike really delays the request (`IRC_SIMULATED_LATENCY_SECONDS`, default 1.5), so logged `latency_ms` values are measured, not invented.
+
 **Terminal 3 — Start the Streamlit dashboard**
 
 ```powershell
@@ -198,7 +229,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **31 tests passing**. The suite covers document processing, evidence retrieval, incident classification and detection, monitoring, LangGraph nodes, graph integration, and Groq/report failure handling. Re-run the suite after code changes to confirm the current checkout's status.
+The latest recorded full-suite run completed with **101 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, the simulated payment API, monitoring, LangGraph nodes, graph integration, and Groq/report failure handling. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
 
 ## Investigation report contents
 
@@ -211,7 +242,7 @@ The generated report is structured around:
 - Recommended diagnostic checks
 - Root-cause confirmation status
 - Investigation limitations
-- Deterministic incident classification and evidence-source details
+- Deterministic provenance classification, rule-based technical classification, and evidence-source details
 - Model and token-usage metadata when returned by the API
 
 A model-generated hypothesis is not automatically a confirmed root cause. Engineers should compare each hypothesis with current incident evidence and perform any operational action through their normal review and approval process.
@@ -222,6 +253,7 @@ A model-generated hypothesis is not automatically a confirmed root cause. Engine
 - The knowledge base contains project runbooks and historical examples. Retrieved historical incidents provide context, not proof.
 - LLM output can be incomplete or incorrect; the verification node validates structure and records limitations, but it does not establish that every diagnosis is factually correct.
 - Current monitoring is log/rule based. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
+- Technical classification uses keyword/field rules. Its confidence value is a transparent heuristic (evidence coverage, margin over the runner-up category, rule strength), not a calibrated probability, and it has not been validated against labelled production incidents.
 - The system generates diagnostic recommendations but does not automatically execute remediation, deployment rollback, service restart, or configuration changes.
 - Human approval/rejection records and persistent engineer review notes are not yet part of the implemented workflow.
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.

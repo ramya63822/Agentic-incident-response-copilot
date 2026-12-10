@@ -1,25 +1,72 @@
+"""Generate simulated payment traffic automatically.
 
-"""Generate simulated payment traffic automatically."""
+Usage::
 
+    python traffic_simulator.py                         # original pattern
+    python traffic_simulator.py --scenario db_timeout
+    python traffic_simulator.py --scenario latency_spike --interval 1
+    python traffic_simulator.py --scenario mixed --count 40
+
+Each cycle sends five successful requests followed by three requests
+using the selected failure scenario. All failures are intentional and
+marked ``reason=simulated_failure`` in the service logs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import itertools
 import json
+import os
 import time
 from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-API_URL = "http://127.0.0.1:8000/payments"
+API_URL = os.getenv("IRC_PAYMENT_API_URL", "http://127.0.0.1:8000/payments")
 INTERVAL_SECONDS = 2
 
+# "simulated_failure" reproduces the original behaviour (simulate_failure=true).
+SCENARIOS = (
+    "simulated_failure",
+    "db_timeout",
+    "latency_spike",
+    "dependency_failure",
+    "mixed",
+)
+MIXED_ROTATION = ("db_timeout", "latency_spike", "dependency_failure")
 
-def send_payment(request_number: int) -> None:
-    # Five successful requests, followed by three intentional failures.
-    position = (request_number - 1) % 8
-    simulate_failure = position >= 5
+SUCCESSES_PER_CYCLE = 5
+FAILURES_PER_CYCLE = 3
+CYCLE_LENGTH = SUCCESSES_PER_CYCLE + FAILURES_PER_CYCLE
 
-    payload = {
-        "amount": 500,
-        "simulate_failure": simulate_failure,
-    }
+
+def build_payload(request_number: int, scenario: str = "simulated_failure") -> dict:
+    """Return the request body for a 1-based request number."""
+    if scenario not in SCENARIOS:
+        raise ValueError(f"Unknown scenario: {scenario}")
+
+    position = (request_number - 1) % CYCLE_LENGTH
+    payload: dict = {"amount": 500, "simulate_failure": False}
+
+    if position < SUCCESSES_PER_CYCLE:
+        return payload
+
+    if scenario == "simulated_failure":
+        payload["simulate_failure"] = True
+        return payload
+
+    if scenario == "mixed":
+        cycle = (request_number - 1) // CYCLE_LENGTH
+        payload["scenario"] = MIXED_ROTATION[cycle % len(MIXED_ROTATION)]
+        return payload
+
+    payload["scenario"] = scenario
+    return payload
+
+
+def send_payment(request_number: int, scenario: str = "simulated_failure") -> None:
+    payload = build_payload(request_number, scenario)
 
     request = Request(
         API_URL,
@@ -29,17 +76,20 @@ def send_payment(request_number: int) -> None:
     )
 
     timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
+    label = payload.get("scenario") or (
+        "simulated_failure" if payload["simulate_failure"] else "normal"
+    )
 
     try:
-        with urlopen(request, timeout=5) as response:
+        with urlopen(request, timeout=10) as response:
             print(
-                f"[{timestamp}] Request #{request_number}: "
+                f"[{timestamp}] Request #{request_number} ({label}): "
                 f"SUCCESS (HTTP {response.status})"
             )
 
     except HTTPError as error:
         print(
-            f"[{timestamp}] Request #{request_number}: "
+            f"[{timestamp}] Request #{request_number} ({label}): "
             f"SIMULATED FAILURE (HTTP {error.code})"
         )
 
@@ -47,18 +97,46 @@ def send_payment(request_number: int) -> None:
         print(f"[{timestamp}] API connection failed: {error.reason}")
 
 
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--scenario",
+        choices=SCENARIOS,
+        default="simulated_failure",
+        help="Failure mode injected in each cycle (default: simulated_failure).",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=INTERVAL_SECONDS,
+        help="Seconds between requests.",
+    )
+    parser.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        help="Stop after this many requests (default: run until Ctrl+C).",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
+    args = parse_args()
     print("Payment traffic simulator started.")
-    print("Pattern: 5 successes, then 3 intentional failures.")
+    print(
+        f"Pattern: {SUCCESSES_PER_CYCLE} successes, then "
+        f"{FAILURES_PER_CYCLE} intentional '{args.scenario}' failures."
+    )
     print("Press Ctrl+C to stop.\n")
 
-    request_number = 1
+    numbers = (
+        range(1, args.count + 1) if args.count else itertools.count(1)
+    )
 
     try:
-        while True:
-            send_payment(request_number)
-            request_number += 1
-            time.sleep(INTERVAL_SECONDS)
+        for request_number in numbers:
+            send_payment(request_number, args.scenario)
+            time.sleep(args.interval)
 
     except KeyboardInterrupt:
         print("\nTraffic simulator stopped.")

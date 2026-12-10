@@ -2,9 +2,12 @@
 """Simulated external payment service for incident monitoring."""
 
 import logging
+import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -19,7 +22,7 @@ LOG_FILE = LOG_DIR / "payment_api.log"
 
 # Use UTC timestamps so the incident detector can parse them.
 class UTCFormatter(logging.Formatter):
-    converter = __import__("time").gmtime
+    converter = time.gmtime
 
 
 formatter = UTCFormatter(
@@ -43,9 +46,26 @@ app = FastAPI(
 )
 
 
+Scenario = Literal[
+    "none",
+    "db_timeout",
+    "latency_spike",
+    "dependency_failure",
+]
+
+# Simulated delay used by the latency_spike scenario. The request really
+# waits this long, so the logged latency_ms is measured, not invented.
+LATENCY_SPIKE_SECONDS = float(os.getenv("IRC_SIMULATED_LATENCY_SECONDS", "1.5"))
+
+
 class PaymentRequest(BaseModel):
     amount: float = Field(gt=0, le=1_000_000)
     simulate_failure: bool = False
+    scenario: Scenario = "none"
+
+
+def _elapsed_ms(started: float) -> float:
+    return (time.perf_counter() - started) * 1000
 
 
 @app.get("/health")
@@ -55,13 +75,73 @@ def health():
 
 @app.post("/payments")
 def create_payment(payment: PaymentRequest):
+    """Process a simulated payment.
+
+    Every injected failure carries ``reason=simulated_failure`` so the
+    provenance classifier can distinguish it from other evidence;
+    ``scenario=`` identifies which failure mode was injected.
+    """
     request_id = str(uuid.uuid4())
+    started = time.perf_counter()
+
+    if payment.scenario == "db_timeout":
+        logger.error(
+            "database connection timeout status=500 route=/payments "
+            "request_id=%s reason=simulated_failure scenario=db_timeout "
+            "latency_ms=%.0f amount=%.2f",
+            request_id,
+            _elapsed_ms(started),
+            payment.amount,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "Simulated database connection timeout",
+                "request_id": request_id,
+            },
+        )
+
+    if payment.scenario == "dependency_failure":
+        logger.error(
+            "upstream fraud-check dependency timed out status=504 "
+            "route=/payments request_id=%s reason=simulated_failure "
+            "scenario=dependency_failure latency_ms=%.0f amount=%.2f",
+            request_id,
+            _elapsed_ms(started),
+            payment.amount,
+        )
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "message": "Simulated upstream dependency timeout",
+                "request_id": request_id,
+            },
+        )
+
+    if payment.scenario == "latency_spike":
+        time.sleep(LATENCY_SPIKE_SECONDS)
+        logger.warning(
+            "request completed slowly status=200 route=/payments "
+            "request_id=%s reason=simulated_failure scenario=latency_spike "
+            "latency_ms=%.0f amount=%.2f",
+            request_id,
+            _elapsed_ms(started),
+            payment.amount,
+        )
+        return {
+            "status": "success",
+            "service": "payment-api",
+            "request_id": request_id,
+            "amount": payment.amount,
+        }
 
     if payment.simulate_failure:
         logger.error(
             "request failed status=500 route=/payments "
-            "request_id=%s reason=simulated_failure amount=%.2f",
+            "request_id=%s reason=simulated_failure latency_ms=%.0f "
+            "amount=%.2f",
             request_id,
+            _elapsed_ms(started),
             payment.amount,
         )
         raise HTTPException(
@@ -74,8 +154,9 @@ def create_payment(payment: PaymentRequest):
 
     logger.info(
         "request completed status=200 route=/payments "
-        "request_id=%s amount=%.2f",
+        "request_id=%s latency_ms=%.0f amount=%.2f",
         request_id,
+        _elapsed_ms(started),
         payment.amount,
     )
 

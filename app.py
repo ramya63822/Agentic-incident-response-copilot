@@ -5,8 +5,10 @@ from datetime import datetime
 from incident_copilot.log_parser import analyze_log_text
 from incident_copilot.sample_data import load_sample_log
 
+from incident_copilot.config import get_detection_settings
+
 from incident_copilot.monitor import (
-    check_for_incident,
+    check_for_incident_signals,
     load_payment_api_logs,
 )
 
@@ -19,6 +21,55 @@ from incident_copilot.incident_store import (
 from incident_copilot.investigation_engine import (
     investigate_incident,
 )
+
+
+def render_technical_classification(technical: dict) -> None:
+    """Show the deterministic technical classification and its evidence."""
+    category = technical.get("category") or technical.get(
+        "primary_category", "unknown"
+    )
+    st.markdown(
+        f"**Technical classification (rule-based):** `{category}`"
+    )
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Affected service", technical.get("affected_service", "unknown"))
+    col2.metric("Category severity", technical.get("severity", "Unknown"))
+    col3.metric(
+        "Rule confidence",
+        f"{technical.get('confidence', 'none')} "
+        f"({technical.get('confidence_score', 0):.2f})",
+    )
+
+    if technical.get("ambiguous"):
+        st.warning("Evidence matches several categories; treat as ambiguous.")
+
+    if technical.get("affected_dependencies"):
+        st.write(
+            "**Affected dependencies:** "
+            + ", ".join(technical["affected_dependencies"])
+        )
+
+    if technical.get("symptoms"):
+        st.write(
+            "**Symptoms:** "
+            + ", ".join(
+                f"{item['symptom']} ({item['count']})"
+                for item in technical["symptoms"]
+            )
+        )
+
+    st.caption(technical.get("explanation", ""))
+    st.caption(
+        "Confidence is a rule-based heuristic, not a calibrated probability."
+    )
+
+    evidence = technical.get("supporting_evidence", [])
+
+    if evidence:
+        st.markdown("**Supporting evidence for this category**")
+        for line in evidence:
+            st.code(line, language="text")
 
 
 # ==================================================
@@ -63,13 +114,28 @@ st.caption(
     "the dashboard runs. Refresh the browser to check again."
 )
 
+detection_settings = get_detection_settings()
+
+st.caption(
+    "Signals: error burst "
+    f"(≥{detection_settings.error_threshold} errors / "
+    f"{detection_settings.error_window_seconds}s), latency breach "
+    f"(≥{detection_settings.latency_breach_count} requests ≥ "
+    f"{detection_settings.latency_threshold_ms:g} ms), error rate "
+    f"(≥{detection_settings.error_rate_threshold:.0%} of at least "
+    f"{detection_settings.error_rate_min_requests} requests). "
+    "Thresholds are configured with IRC_* environment variables."
+)
+
 log_text = load_payment_api_logs()
 
 if log_text.strip():
 
-    monitor_result = check_for_incident(
-    log_text=log_text,
-    lookback_seconds=60,)
+    monitor_result = check_for_incident_signals(
+        log_text=log_text,
+        settings=detection_settings,
+        lookback_seconds=detection_settings.lookback_seconds,
+    )
 
     if monitor_result:
 
@@ -107,6 +173,17 @@ if log_text.strip():
             monitor_result["description"]
         )
 
+        st.markdown("**Detection signals fired**")
+
+        for signal in monitor_result["signals"]:
+            st.write(
+                f"- `{signal['signal']}` — {signal['description']}"
+            )
+
+        render_technical_classification(
+            monitor_result["technical_classification"]
+        )
+
         st.caption(
             f"Incident ID: {saved_incident['id']} | "
             f"Status: {saved_incident['status']}"
@@ -133,7 +210,9 @@ if log_text.strip():
     else:
 
         recovered_count = recover_stale_incidents(
-            recovery_after_seconds=30
+            recovery_after_seconds=(
+                detection_settings.recovery_after_seconds
+            )
         )
 
         if recovered_count:
@@ -370,6 +449,14 @@ if incidents:
                     st.info(
                         "The AI did not identify any possible causes."
                     )
+
+                technical_report = report.get(
+                    "technical_classification"
+                )
+
+                if technical_report:
+                    st.markdown("### Technical Classification")
+                    render_technical_classification(technical_report)
 
                 # Recommended checks
                 st.markdown(
