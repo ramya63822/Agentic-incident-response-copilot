@@ -17,7 +17,15 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 - **Runs an orchestrated investigation:** LangGraph coordinates four sequential stages: classification, evidence retrieval, LLM investigation, and report verification.
 - **Generates evidence-grounded investigation reports:** A Groq-hosted LLM receives the current incident evidence, deterministic classification, and retrieved context, each item labelled with a citation id (`LOG-n`, `RB-n`, `HI-n`). Deterministic verification then checks every observed fact and hypothesis against the cited evidence, separates observed facts, rule-based candidate causes and AI-generated hypotheses, and only allows a confirmed root cause when a high-confidence hypothesis cites current-log evidence and no historical incident was involved.
 - **Degrades safely when the LLM is unavailable:** Missing API keys, timeouts, rate limits and malformed responses produce clear errors; transient failures and malformed JSON are retried. The dashboard then shows a clearly-labelled deterministic report (log facts, rule-based causes, runbook references) instead of failing.
-- **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, and AI investigation report view.
+- **Evaluates itself reproducibly:** A labelled, synthetic scenario set drives an evaluation framework that covers:
+  - detection precision, recall and F1;
+  - classification accuracy, per-category precision, recall and F1, and a confusion matrix;
+  - retrieval Precision@K, Recall@K and MRR;
+  - evidence grounding and citation validity;
+  - root-cause hypothesis quality.
+
+  Rule-based and LLM metrics are kept separate. LLM evaluation runs offline on hand-written mock responses by default. Results export to JSON and CSV and appear on an Evaluation page in the dashboard.
+- **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, AI investigation report view, and the evaluation page.
 
 ## Architecture
 
@@ -70,7 +78,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 4. **Verify** — checks required report fields and data types, then grounds the report:
    - observed facts must cite valid evidence ids (a transparent word-overlap match against log lines is the fallback); facts without support move to `unsupported_claims`;
    - each AI hypothesis is labelled `log_supported`, `context_only` or `unsupported`; hypotheses not supported by current logs have their confidence capped at Low, and invented citation ids are reported;
-   - root-cause confirmation is withheld unless a High-confidence hypothesis cites current-log evidence and no historical incident was retrieved;
+   - root-cause confirmation is withheld unless a High-confidence hypothesis cites current-log evidence, no historical incident was retrieved, the rule-based category is known, unambiguous and at least medium confidence, and the hypothesis names a mechanism of that category;
    - missing evidence (per technical category, plus what the AI lists) and system-detected limitations are listed explicitly;
    - deterministic classifications, rule-based candidate causes and attributed evidence sources are attached by code, not by the model.
 
@@ -100,6 +108,8 @@ incident-response-copilot-starter/
 ├── payment_api.py                 # Simulated payment-service API
 ├── traffic_simulator.py           # Generates normal and failure traffic
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
+├── run_evaluation.py              # Runs the evaluation and exports JSON/CSV
+├── pages/1_Evaluation.py          # Streamlit evaluation dashboard page
 ├── requirements.txt
 ├── .env.example                   # Environment-variable template, if present
 ├── incident_copilot/
@@ -113,6 +123,9 @@ incident-response-copilot-starter/
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
 │   ├── evidence_retriever.py      # Query construction, metadata filtering, citations
+│   ├── evaluation_dataset.py      # Loads/validates the labelled evaluation scenarios
+│   ├── evaluation_metrics.py      # Precision/recall/F1, confusion matrix, P@K/R@K, MRR
+│   ├── evaluation_runner.py       # Runs rule-based and LLM evaluations, exports results
 │   ├── grounding.py               # Evidence grounding and root-cause verification
 │   ├── remediation_catalog.py     # Allowlist of simulated remediation actions
 │   ├── remediation_engine.py      # Recommendations, approval, execution, verification
@@ -127,6 +140,7 @@ incident-response-copilot-starter/
 │   ├── logs/                      # Simulated service logs
 │   ├── runbooks/                  # Operational guidance documents
 │   ├── incidents/                 # Historical incident examples
+│   ├── evaluation/                # Labelled scenarios, mock LLM responses, results/ (generated)
 │   ├── chroma_db/                 # Generated vector database (local)
 │   └── incidents.db               # Generated SQLite database (local)
 └── tests/                         # Unit, integration, and failure-path tests
@@ -260,7 +274,92 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **260 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
+The latest recorded full-suite run completed with **320 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
+
+## Evaluation
+
+```powershell
+python run_evaluation.py                     # rule-based + retrieval + offline (mock) LLM evaluation
+python run_evaluation.py --skip-retrieval    # without the embedding model / ChromaDB index
+python run_evaluation.py --llm skip          # rule-based metrics only
+python run_evaluation.py --llm live          # opt-in: real Groq calls (needs GROQ_API_KEY)
+python run_evaluation.py --dataset data/evaluation/holdout_scenarios.json --llm skip   # held-out set
+python run_evaluation.py --baseline old/results.json   # print and save (comparison.csv) metric deltas
+```
+
+The same evaluation can be run from the **Evaluation** page in the Streamlit sidebar. That page offers offline and skip modes only; live mode is CLI-only, so it can't be started by accident.
+
+Results go to `data/evaluation/results/`, which is git-ignored and can be changed with `--output-dir` or `IRC_EVALUATION_RESULTS_DIR`:
+- `results.json`: everything, plus metadata (dataset SHA-256, mock-file SHA-256, detection settings, K values, mode, time);
+- `summary.csv`, `classification_per_category.csv`, `confusion_matrix.csv`, `scenarios.csv`.
+
+**Dataset.** `data/evaluation/scenarios.json` holds 30 synthetic scenarios:
+- 23 incidents, covering all eight failure categories and three `unknown` cases;
+- 7 with no incident;
+- 5 marked as ambiguous, each with its acceptable categories.
+
+Each scenario stores compact `[offset, level, message]` events, which are expanded into log lines in the payment API's format. Labels are the incident flag, primary and acceptable categories, the ambiguity flag, relevant knowledge-base documents, and root-cause keyword groups. A root cause is `null` when it can't be determined from the logs.
+
+**Held-out set.** `data/evaluation/holdout_scenarios.json` holds 16 more scenarios: 14 incidents (5 ambiguous) and 2 with no incident. They use different wording and failure mixes. They were written and labelled *before* the reliability fixes below and were never used to design them, so they check whether the fixes generalise. No mock LLM responses exist for them, so evaluate them with `--llm skip`.
+
+**Rule-based section** (no LLM):
+- **Detection:** precision, recall, F1 and accuracy of multi-signal detection, using the default thresholds and no lookback filter.
+- **Classification:** accuracy (strict, unambiguous-only and lenient), per-category precision, recall and F1, macro averages, a confusion matrix over all nine labels, accuracy by confidence level, and precision and recall of the ambiguity flag.
+- **Retrieval:** document-level Precision@K, Recall@K, hit rate and MRR, in two variants. `pipeline` filters by the classifier's predicted category, as production does. `oracle_category` filters by the labelled category, to separate retrieval quality from classification errors. Precision@K divides by K, so with one or two relevant documents per scenario it is capped below 1 for larger K. Two noise measures cover incidents where little or nothing is relevant: documents (and historical incidents) returned when no document is relevant, and irrelevant documents returned for incidents classified as `unknown`.
+
+**LLM section:**
+- **Offline mode** (`offline_mock`, the default) sends hand-written responses from `mock_llm_responses.json` through the production parser and the grounding and verification code. Some responses contain deliberate defects (invented citations, unsupported facts, wrong or context-only hypotheses, unwarranted root-cause confirmations, malformed JSON), each listed in the file. These metrics test the pipeline and the scoring code. **They say nothing about any model's quality.**
+- **Live mode** sends every incident scenario to the configured Groq model. Its results vary from run to run.
+- **Metrics:** citation validity (ids the model cited that exist), fact grounding rate, unsupported-claim rate, lexical-fallback and context-only counts, hypothesis grounding mix, confidence caps, root-cause claims vs. confirmations vs. downgrades, and *unsafe confirmations* (confirmed despite historical context, without a log-supported High hypothesis, or with an unknown or ambiguous category; should always be 0).
+- **Root-cause quality:** hit@1, hit@3 and MRR on labelled scenarios. On scenarios without a labelled root cause, the abstention rate and the number of unwarranted confirmations. Matching uses labelled keyword groups: a transparent but crude stand-in for semantic agreement.
+
+Every number is computed when the evaluation runs; nothing is hard-coded. Undefined metrics (for example precision with no positive predictions) are reported as empty or "n/a", never as 0 or 1.
+
+### Evaluation-driven reliability fixes
+
+The first evaluation run exposed four problems. Each fix below targets the mechanism behind a problem, not the scenarios that exposed it, and each has regression tests in `tests/test_reliability_regressions.py` that use new log wording.
+
+1. **Mixed evidence was misclassified.** The generic "5xx on the /payments route" rule matched every line of an incident with both database and dependency timeouts, and outscored both real causes.
+   - **Fix:** every classifier rule now has a kind: `specific` (describes a mechanism), `status` (a characteristic HTTP status) or `generic` (a symptom shared by many failures). With *explaining away*, generic matches only count on lines that no category explains with specific or status evidence.
+   - Generic-only evidence is capped at low confidence. Explained-away categories stay in the `categories` list with `raw_score` and `explained_away` so they remain visible.
+2. **Ambiguity detection was weak.** Only the score ratio was checked.
+   - **Fix:** evidence is now flagged ambiguous if any of four documented signals hold, and each reason is reported in `ambiguity_reasons` and `ambiguous_with`:
+     - comparable scores (the original rule);
+     - a second failure mode with its own evidence on separate lines (at least 2 lines and 25% of the top category's lines);
+     - most top-category lines also describing another category's mechanism (e.g. "database connection pool exhausted");
+     - the top category resting only on status codes or generic symptoms that another category also matches (a bare `status=503`).
+3. **Unknown-category retrieval returned irrelevant documents.** On the evaluation sets, the distances of relevant documents (0.25–0.73) and irrelevant ones (0.37–0.89) overlap too much for a similarity threshold to separate them.
+   - **Fix:** when the classifier explicitly reports `unknown`, historical incidents are no longer retrieved, because unrelated history biases the investigation. Any runbooks returned are marked `general_guidance`, and the report states this as a limitation.
+   - Ranking itself is unchanged: S19's one relevant runbook is still not ranked first.
+4. **A root cause was confirmed only because its citations were valid.**
+   - **Fix:** confirmation now also requires a known, unambiguous rule-based category with at least medium confidence, and a supporting hypothesis that names a mechanism from that category (checked with the classifier's own mechanism rules).
+   - This check works at category level: it can't distinguish two mechanisms within one category, such as pool exhaustion vs. a database outage.
+
+**Results before and after** (UTC 2026-12-10, default settings; development set SHA-256 `e1259c0bc47b…`, held-out set `57679a368513…`). Re-run the evaluation to check the current checkout.
+
+| Metric | Development: before → after | Held-out: before → after |
+|---|---|---|
+| Detection precision / recall | 1.00 / 1.00 → 1.00 / 1.00 | 1.00 / 1.00 → 1.00 / 1.00 |
+| Classification strict accuracy | 0.913 (21/23) → 0.957 (22/23) | 0.929 (13/14) → 0.929 (13/14) |
+| Classification lenient accuracy | 0.957 → 1.000 | 1.000 → 1.000 |
+| Macro F1 | 0.925 → 0.968 | 0.941 → 0.941 |
+| Ambiguity flag precision / recall | 0.667 / 0.400 → 0.833 / 1.000 | 1.000 / 0.500 → 1.000 / 1.000 |
+| Retrieval (pipeline) P@1 / R@3 / MRR | 0.905 / 0.893 / 0.938 → 0.905 / 0.952 / 0.944 | 0.769 / 0.923 / 0.885 → unchanged |
+| Documents returned when none relevant (mean) | 3.0 → 1.0 | 2.0 → 0.0 |
+| Historical incidents returned when none relevant | 4 → 0 | 2 → 0 |
+| Unknown category: irrelevant documents returned (mean) | 3.33 → 1.33 | 2.0 → 0.0 |
+| Offline mock: root-cause confirmations / unwarranted | 2 / 1 → 1 / 0 | (not evaluated) |
+| Offline mock: unsafe confirmations | 0 → 0 | (not evaluated) |
+| Offline mock: root-cause hit@1 | 0.846 → 0.846 | (not evaluated) |
+
+How to read these results:
+- **The development-set gains are optimistic.** The development set was used to diagnose the problems. The held-out set is the fairer check: there, ambiguity recall rose from 0.5 to 1.0 with precision unchanged, and retrieval noise for its unknown-category incident fell to zero. Classification accuracy on the held-out set did not change; H12 (MySQL "too many connections") is still classified as `resource_exhaustion` rather than the labelled `database_failure`, which is an acceptable alternative.
+- **A new false positive:** S06 (calls that "exceeded 3000ms budget" with HTTP 503) is now flagged ambiguous against my label. None of the rules describe that wording, so the classifier only sees a 503. I didn't add a rule for that wording, because it would only fit this dataset.
+- **One cause is still confirmed.** S16 (out of memory) stays confirmed: its category is clear and its hypothesis names the mechanism. Confirmation now depends more on the deterministic classifier, so classifier mistakes can also block or allow confirmations.
+- **Detection results are not meaningful.** The negative scenarios are easy to separate, so the perfect detection scores tell you little.
+- **Behaviour change in the dashboard:** the default simulated failure (generic HTTP 500 on /payments) is now classified as ambiguous `payment_failure` with low confidence. As a result, the simulated remediation engine raises the risk of *Restart payment service* to High, which requires a written justification.
+
+These results come from 46 synthetic scenarios written by the same author as the classification rules. They are not estimates of production accuracy.
 
 ## Investigation report contents
 
@@ -321,9 +420,13 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
 - The knowledge base contains project runbooks and historical examples. Retrieved historical incidents provide context, not proof.
 - LLM output can be incomplete or incorrect. Grounding checks that cited evidence exists and that facts relate to log lines; it does not prove that a statement correctly interprets that evidence. The word-overlap fallback can accept loosely related statements or reject correct paraphrases.
-- Retrieval relevance has only been checked manually on the small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
+- Retrieval relevance is measured only on 21 labelled synthetic scenarios over a small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
+- The evaluation dataset is small (30 scenarios), synthetic, and labelled by the same author who wrote the classification rules and the mock LLM responses, so it can share their blind spots. No live-LLM evaluation results are recorded in this repository.
 - Current monitoring is log/rule based. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
 - Technical classification uses keyword/field rules. Its confidence value is a transparent heuristic (evidence coverage, margin over the runner-up category, rule strength), not a calibrated probability, and it has not been validated against labelled production incidents.
+- The rule kinds (specific, status, generic) and the ambiguity thresholds (0.75 score ratio; 2 lines and 25% for a competing failure mode; more than 50% of lines for overlapping descriptions) are design choices. They were not fitted or validated on real incidents. Wording that no rule covers (for example "exceeded budget") is invisible to the classifier.
+- Root-cause confirmation relies on the rule-based classifier. If the classifier is wrong, a correct confirmation can be blocked or an incorrect one allowed. The check that a hypothesis matches the category is lexical and works only at category level.
+- For unknown-category incidents, retrieval drops historical incidents but its ranking of runbooks is not improved. Embedding similarity alone does not reliably separate relevant from irrelevant documents in this knowledge base.
 - Remediation is simulated end to end. Actions update simulated component state in SQLite; they do not restart the FastAPI process, change configuration or contact any infrastructure, and nothing runs without an engineer's approval. The action catalog, risk levels and category mapping are hand-written for this prototype and have not been validated against real incidents.
 - Recovery verification relies on the payment-API log file and a simulated health flag. A "recovered" result means the logs in the observation window met the configured thresholds. It does not prove the action caused the recovery: stopping the failure injection has the same effect.
 - Engineer identity is the free-text name typed in the sidebar; there is no authentication or role-based authorisation for approvals.

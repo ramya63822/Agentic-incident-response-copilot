@@ -1,0 +1,249 @@
+{
+  "version": "1.0",
+  "description": "Held-out synthetic scenarios, written and labelled BEFORE the reliability fixes were implemented and never used to design them. Used to check that fixes generalise beyond the development set (scenarios.json). Not production data.",
+  "base_time": "2026-11-03T14:00:00Z",
+  "service": "payment-api",
+  "scenarios": [
+    {
+      "id": "H01-rate-limit-and-resets",
+      "description": "Rate limiting and connection resets at the same time.",
+      "events": [
+        [0, "ERROR", "rate limit exceeded for client c-12 status=429 route=/charge"],
+        [2, "ERROR", "connection reset by peer while calling acquirer status=502 route=/charge"],
+        [4, "ERROR", "rate limit exceeded for client c-12 status=429 route=/charge"],
+        [6, "ERROR", "connection reset by peer while calling acquirer status=502 route=/charge"],
+        [8, "ERROR", "rate limit exceeded for client c-12 status=429 route=/charge"]
+      ],
+      "expected": {
+        "incident": true, "category": "rate_limiting",
+        "acceptable_categories": ["rate_limiting", "network_failure"], "ambiguous": true,
+        "relevant_sources": ["access_and_rate_limits.md", "dependency_timeouts.md"],
+        "root_cause": {"keywords": [["rate", "reset", "network", "throttl"]]}
+      }
+    },
+    {
+      "id": "H02-insufficient-funds",
+      "description": "Transactions failing for insufficient funds.",
+      "events": [
+        [0, "ERROR", "transaction failed: insufficient funds status=402 route=/charge"],
+        [5, "ERROR", "transaction failed: insufficient funds status=402 route=/charge"],
+        [9, "ERROR", "transaction failed: insufficient funds status=402 route=/charge"]
+      ],
+      "expected": {
+        "incident": true, "category": "payment_failure",
+        "acceptable_categories": ["payment_failure"], "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {"keywords": [["funds", "declin"]]}
+      }
+    },
+    {
+      "id": "H03-replica-failure",
+      "description": "Database replica connection failures and replication lag.",
+      "events": [
+        [0, "ERROR", "sqlstate 08006 connection failure on replica status=500 route=/payments"],
+        [4, "ERROR", "replication lag 45s on replica db-replica-2"],
+        [7, "ERROR", "sqlstate 08006 connection failure on replica status=500 route=/payments"],
+        [11, "ERROR", "sqlstate 08006 connection failure on replica status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "database_failure",
+        "acceptable_categories": ["database_failure"], "ambiguous": false,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001"],
+        "root_cause": {"keywords": [["replica", "replication", "database"]]}
+      }
+    },
+    {
+      "id": "H04-risk-engine-not-responding",
+      "description": "Downstream risk engine not responding.",
+      "events": [
+        [0, "ERROR", "downstream risk-engine not responding status=504 route=/payments"],
+        [3, "ERROR", "downstream risk-engine not responding status=504 route=/payments"],
+        [6, "ERROR", "downstream risk-engine not responding status=504 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout"], "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {"keywords": [["risk-engine", "risk engine"]]}
+      }
+    },
+    {
+      "id": "H05-expired-token",
+      "description": "Expired tokens rejected with 403.",
+      "events": [
+        [0, "ERROR", "access denied: expired token for client c-9 status=403 route=/payments"],
+        [2, "ERROR", "access denied: expired token for client c-9 status=403 route=/payments"],
+        [5, "ERROR", "access denied: expired token for client c-9 status=403 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "authentication_failure",
+        "acceptable_categories": ["authentication_failure"], "ambiguous": false,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {"keywords": [["token"], ["expired"]]}
+      }
+    },
+    {
+      "id": "H06-traceback",
+      "description": "Python traceback in the payments handler.",
+      "events": [
+        [0, "ERROR", "Traceback (most recent call last): ValueError: invalid amount status=500 route=/payments"],
+        [6, "ERROR", "Traceback (most recent call last): ValueError: invalid amount status=500 route=/payments"],
+        [12, "ERROR", "Traceback (most recent call last): ValueError: invalid amount status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "application_server_failure",
+        "acceptable_categories": ["application_server_failure"], "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {"keywords": [["valueerror", "bug", "amount"]]}
+      }
+    },
+    {
+      "id": "H07-no-route-to-host",
+      "description": "No route to the ledger host.",
+      "events": [
+        [0, "ERROR", "no route to host 10.2.3.4 while calling ledger status=502 route=/payments"],
+        [3, "ERROR", "no route to host 10.2.3.4 while calling ledger status=502 route=/payments"],
+        [6, "ERROR", "no route to host 10.2.3.4 while calling ledger status=502 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "network_failure",
+        "acceptable_categories": ["network_failure"], "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md"],
+        "root_cause": {"keywords": [["route", "network", "unreachable"]]}
+      }
+    },
+    {
+      "id": "H08-disk-and-files",
+      "description": "Disk full and file-handle exhaustion.",
+      "events": [
+        [0, "CRITICAL", "disk full: no space left on device /var/log"],
+        [4, "ERROR", "too many open files while writing receipt"],
+        [8, "CRITICAL", "disk full: no space left on device /var/log"]
+      ],
+      "expected": {
+        "incident": true, "category": "resource_exhaustion",
+        "acceptable_categories": ["resource_exhaustion"], "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {"keywords": [["disk", "space", "files"]]}
+      }
+    },
+    {
+      "id": "H09-feature-flag-inconsistency",
+      "description": "Errors outside the taxonomy (feature flag inconsistency).",
+      "events": [
+        [0, "ERROR", "feature flag evaluation returned inconsistent variant flag=checkout_v2"],
+        [9, "ERROR", "feature flag evaluation returned inconsistent variant flag=checkout_v2"],
+        [17, "ERROR", "feature flag evaluation returned inconsistent variant flag=checkout_v2"]
+      ],
+      "expected": {
+        "incident": true, "category": "unknown",
+        "acceptable_categories": ["unknown"], "ambiguous": false,
+        "relevant_sources": [], "root_cause": null
+      }
+    },
+    {
+      "id": "H10-bare-503",
+      "description": "Bare HTTP 503 on /charge with no further detail.",
+      "events": [
+        [0, "ERROR", "request failed status=503 route=/charge"],
+        [3, "ERROR", "request failed status=503 route=/charge"],
+        [6, "ERROR", "request failed status=503 route=/charge"]
+      ],
+      "expected": {
+        "incident": true, "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout", "application_server_failure", "payment_failure"],
+        "ambiguous": true,
+        "relevant_sources": ["dependency_timeouts.md", "payment_service.md"],
+        "root_cause": null
+      }
+    },
+    {
+      "id": "H11-threads-and-crashes",
+      "description": "Thread pool saturation and worker crashes.",
+      "events": [
+        [0, "ERROR", "thread pool saturated: 200 of 200 threads busy"],
+        [3, "CRITICAL", "worker 2 crashed: watchdog timeout"],
+        [6, "ERROR", "thread pool saturated: 200 of 200 threads busy"],
+        [9, "CRITICAL", "worker 4 crashed: watchdog timeout"]
+      ],
+      "expected": {
+        "incident": true, "category": "resource_exhaustion",
+        "acceptable_categories": ["resource_exhaustion", "application_server_failure"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {"keywords": [["thread", "saturat"]]}
+      }
+    },
+    {
+      "id": "H12-mysql-too-many-connections",
+      "description": "MySQL refusing connections because its connection limit is reached.",
+      "events": [
+        [0, "ERROR", "mysql error 1040: too many connections status=500 route=/payments"],
+        [4, "ERROR", "mysql error 1040: too many connections status=500 route=/payments"],
+        [8, "ERROR", "mysql error 1040: too many connections status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "database_failure",
+        "acceptable_categories": ["database_failure", "resource_exhaustion"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001"],
+        "root_cause": {"keywords": [["connection"], ["limit", "too many", "max"]]}
+      }
+    },
+    {
+      "id": "H13-fx-rates-unavailable",
+      "description": "Upstream FX-rates service unavailable.",
+      "events": [
+        [0, "ERROR", "upstream fx-rates service unavailable status=503 route=/payments"],
+        [4, "ERROR", "upstream fx-rates service unavailable status=503 route=/payments"],
+        [8, "ERROR", "upstream fx-rates service unavailable status=503 route=/payments"]
+      ],
+      "expected": {
+        "incident": true, "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout"], "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {"keywords": [["fx"], ["unavailable", "down"]]}
+      }
+    },
+    {
+      "id": "H14-tls-to-acquirer",
+      "description": "TLS handshake failures to the acquirer gateway.",
+      "events": [
+        [0, "ERROR", "tls handshake failed with acquirer gateway status=502 route=/charge"],
+        [5, "ERROR", "tls handshake failed with acquirer gateway status=502 route=/charge"],
+        [10, "ERROR", "tls handshake failed with acquirer gateway status=502 route=/charge"]
+      ],
+      "expected": {
+        "incident": true, "category": "network_failure",
+        "acceptable_categories": ["network_failure"], "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md"],
+        "root_cause": {"keywords": [["tls", "certificate", "handshake"]]}
+      }
+    },
+    {
+      "id": "H15-two-auth-failures",
+      "description": "Two isolated auth failures among healthy traffic.",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [4, "ERROR", "authentication failed: invalid token status=401 route=/payments"],
+        [8, "INFO", "request completed status=200 route=/payments latency_ms=38"],
+        [12, "INFO", "request completed status=200 route=/payments latency_ms=41"],
+        [16, "ERROR", "authentication failed: invalid token status=401 route=/payments"],
+        [20, "INFO", "request completed status=200 route=/payments latency_ms=39"],
+        [24, "INFO", "request completed status=200 route=/payments latency_ms=40"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "H16-deprecation-warnings",
+      "description": "Deprecation warnings only.",
+      "events": [
+        [0, "WARNING", "deprecated API version v1 used by client c-4"],
+        [2, "WARNING", "deprecated API version v1 used by client c-4"],
+        [4, "WARNING", "deprecated API version v1 used by client c-5"],
+        [6, "INFO", "request completed status=200 route=/payments latency_ms=40"]
+      ],
+      "expected": {"incident": false}
+    }
+  ]
+}

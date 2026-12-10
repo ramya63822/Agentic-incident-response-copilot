@@ -1,0 +1,581 @@
+{
+  "version": "1.0",
+  "description": "Synthetic, hand-labelled evaluation scenarios for the simulated payment service. Labels were assigned by the author from the log text before running the system. Not production data.",
+  "base_time": "2026-11-02T09:00:00Z",
+  "service": "payment-api",
+  "scenarios": [
+    {
+      "id": "S01-payment-declines",
+      "description": "Burst of card declines returned by the payment processor.",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=42"],
+        [5, "ERROR", "charge failed: card declined by payment processor code=do_not_honor status=402 route=/payments latency_ms=180"],
+        [9, "ERROR", "charge failed: card declined by payment processor code=insufficient_funds status=402 route=/payments latency_ms=171"],
+        [14, "ERROR", "payment processor rejected transaction txn=8812 status=402 route=/payments latency_ms=166"],
+        [20, "ERROR", "charge failed: card declined by payment processor code=do_not_honor status=402 route=/payments latency_ms=175"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "payment_failure",
+        "acceptable_categories": ["payment_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "The payment processor is declining or rejecting charges.",
+          "keywords": [["declin", "reject"], ["processor", "card", "issuer"]]
+        }
+      }
+    },
+    {
+      "id": "S02-simulated-http-500",
+      "description": "The project's default injected failure: generic HTTP 500 on /payments.",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=4"],
+        [2, "INFO", "request completed status=200 route=/payments latency_ms=3"],
+        [4, "ERROR", "request failed status=500 route=/payments reason=simulated_failure latency_ms=3"],
+        [6, "ERROR", "request failed status=500 route=/payments reason=simulated_failure latency_ms=2"],
+        [8, "ERROR", "request failed status=500 route=/payments reason=simulated_failure latency_ms=3"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "payment_failure",
+        "acceptable_categories": ["payment_failure", "application_server_failure"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "Failures were deliberately injected by the traffic simulator.",
+          "keywords": [["simulat", "inject"]]
+        }
+      }
+    },
+    {
+      "id": "S03-db-timeout",
+      "description": "Injected database connection timeouts (db_timeout scenario).",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=5"],
+        [2, "ERROR", "database connection timeout status=500 route=/payments reason=simulated_failure scenario=db_timeout latency_ms=4"],
+        [4, "ERROR", "database connection timeout status=500 route=/payments reason=simulated_failure scenario=db_timeout latency_ms=3"],
+        [6, "ERROR", "database connection timeout status=500 route=/payments reason=simulated_failure scenario=db_timeout latency_ms=5"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "database_failure",
+        "acceptable_categories": ["database_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001"],
+        "root_cause": {
+          "summary": "Database connections time out (injected db_timeout failure).",
+          "keywords": [["database", "db"], ["timeout", "timed out", "connect"]]
+        }
+      }
+    },
+    {
+      "id": "S04-postgres-unreachable",
+      "description": "Postgres primary unreachable plus a deadlock.",
+      "events": [
+        [0, "ERROR", "could not connect to postgres at db-primary:5432: connection timed out status=500 route=/payments"],
+        [7, "ERROR", "query failed: deadlock detected on table payments status=500 route=/payments"],
+        [12, "ERROR", "could not connect to postgres at db-primary:5432: connection timed out status=500 route=/payments"],
+        [18, "INFO", "request completed status=200 route=/payments latency_ms=61"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "database_failure",
+        "acceptable_categories": ["database_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001"],
+        "root_cause": {
+          "summary": "The Postgres primary is unreachable or overloaded.",
+          "keywords": [["postgres", "database", "db"], ["unreachable", "connect", "deadlock", "overload", "unavailable"]]
+        }
+      }
+    },
+    {
+      "id": "S05-fraud-check-timeout",
+      "description": "Injected upstream fraud-check timeouts (dependency_failure scenario).",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=6"],
+        [2, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments reason=simulated_failure scenario=dependency_failure latency_ms=3"],
+        [4, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments reason=simulated_failure scenario=dependency_failure latency_ms=4"],
+        [6, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments reason=simulated_failure scenario=dependency_failure latency_ms=3"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout"],
+        "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {
+          "summary": "The fraud-check dependency times out (injected).",
+          "keywords": [["fraud"], ["timeout", "timed out", "slow", "overload"]]
+        }
+      }
+    },
+    {
+      "id": "S06-ledger-budget-exceeded",
+      "description": "Calls to a ledger service exceed their latency budget.",
+      "events": [
+        [0, "ERROR", "call to ledger-service exceeded 3000ms budget; giving up status=503 route=/payments latency_ms=3004"],
+        [6, "ERROR", "call to ledger-service exceeded 3000ms budget; giving up status=503 route=/payments latency_ms=3001"],
+        [11, "ERROR", "call to ledger-service exceeded 3000ms budget; giving up status=503 route=/payments latency_ms=3007"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout"],
+        "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {
+          "summary": "The ledger service responds slower than the client budget.",
+          "keywords": [["ledger"], ["slow", "budget", "exceed", "timeout", "latency"]]
+        }
+      }
+    },
+    {
+      "id": "S07-invalid-token",
+      "description": "Requests rejected because a merchant token is invalid.",
+      "events": [
+        [0, "ERROR", "authentication failed: invalid token for merchant m-19 status=401 route=/payments"],
+        [3, "ERROR", "authentication failed: invalid token for merchant m-19 status=401 route=/payments"],
+        [7, "ERROR", "authentication failed: invalid token for merchant m-19 status=401 route=/payments"],
+        [9, "ERROR", "authentication failed: invalid token for merchant m-19 status=401 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "authentication_failure",
+        "acceptable_categories": ["authentication_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {
+          "summary": "The merchant's token is invalid, expired or revoked.",
+          "keywords": [["token", "credential"], ["invalid", "expired", "revoked", "rotat"]]
+        }
+      }
+    },
+    {
+      "id": "S08-api-key-rejected",
+      "description": "Merchant API key and webhook signature rejected.",
+      "events": [
+        [0, "ERROR", "merchant API key rejected by auth service status=403 route=/payments"],
+        [4, "ERROR", "signature verification failed for webhook status=401 route=/payments/webhook"],
+        [8, "ERROR", "merchant API key rejected by auth service status=403 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "authentication_failure",
+        "acceptable_categories": ["authentication_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {
+          "summary": "Merchant credentials (API key / signing secret) are wrong or rotated.",
+          "keywords": [["key", "signature", "secret", "credential"], ["reject", "invalid", "rotat", "wrong", "fail"]]
+        }
+      }
+    },
+    {
+      "id": "S09-too-many-requests",
+      "description": "A merchant exceeds the request rate limit.",
+      "events": [
+        [0, "ERROR", "too many requests from merchant m-42 status=429 route=/payments retry-after=30"],
+        [1, "ERROR", "too many requests from merchant m-42 status=429 route=/payments retry-after=30"],
+        [2, "ERROR", "too many requests from merchant m-42 status=429 route=/payments retry-after=29"],
+        [3, "ERROR", "too many requests from merchant m-42 status=429 route=/payments retry-after=28"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "rate_limiting",
+        "acceptable_categories": ["rate_limiting"],
+        "ambiguous": false,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {
+          "summary": "Merchant m-42 exceeds its request rate limit.",
+          "keywords": [["rate", "quota", "throttl", "too many"]]
+        }
+      }
+    },
+    {
+      "id": "S10-quota-exceeded",
+      "description": "A merchant's request quota is exhausted.",
+      "events": [
+        [0, "ERROR", "request rejected: quota exceeded for merchant m-7 status=429 route=/payments"],
+        [10, "ERROR", "request rejected: quota exceeded for merchant m-7 status=429 route=/payments"],
+        [20, "ERROR", "request rejected: quota exceeded for merchant m-7 status=429 route=/payments"],
+        [25, "INFO", "request completed status=200 route=/payments latency_ms=40"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "rate_limiting",
+        "acceptable_categories": ["rate_limiting"],
+        "ambiguous": false,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {
+          "summary": "Merchant m-7 has used up its request quota.",
+          "keywords": [["quota", "rate", "limit"]]
+        }
+      }
+    },
+    {
+      "id": "S11-unhandled-exception",
+      "description": "Code bug: unhandled KeyError in the payments handler.",
+      "events": [
+        [0, "ERROR", "unhandled exception in POST /payments: KeyError 'currency' status=500 route=/payments"],
+        [4, "ERROR", "unhandled exception in POST /payments: KeyError 'currency' status=500 route=/payments"],
+        [9, "ERROR", "unhandled exception in POST /payments: KeyError 'currency' status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "application_server_failure",
+        "acceptable_categories": ["application_server_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "A code defect: requests without 'currency' raise an unhandled KeyError.",
+          "keywords": [["keyerror", "currency", "bug", "defect", "code"]]
+        }
+      }
+    },
+    {
+      "id": "S12-worker-segfault",
+      "description": "Worker processes crash with a segmentation fault.",
+      "events": [
+        [0, "CRITICAL", "worker 3 crashed with segmentation fault; supervisor restarting"],
+        [5, "ERROR", "internal server error status=500 route=/payments"],
+        [9, "CRITICAL", "worker 1 crashed with segmentation fault; supervisor restarting"],
+        [12, "ERROR", "internal server error status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "application_server_failure",
+        "acceptable_categories": ["application_server_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "Worker processes crash (segmentation fault).",
+          "keywords": [["crash", "segfault", "segmentation"]]
+        }
+      }
+    },
+    {
+      "id": "S13-connection-refused",
+      "description": "Ledger service refuses or resets connections.",
+      "events": [
+        [0, "ERROR", "connection refused by ledger-service:8443 status=502 route=/payments"],
+        [3, "ERROR", "connection reset by peer while reading from ledger-service status=502 route=/payments"],
+        [6, "ERROR", "connection refused by ledger-service:8443 status=502 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "network_failure",
+        "acceptable_categories": ["network_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md"],
+        "root_cause": {
+          "summary": "Network connectivity to ledger-service is failing (refused/reset).",
+          "keywords": [["ledger", "network"], ["refus", "reset", "unreachable", "down", "connectivity"]]
+        }
+      }
+    },
+    {
+      "id": "S14-dns-tls",
+      "description": "DNS resolution and TLS handshake failures towards fraud-check.",
+      "events": [
+        [0, "ERROR", "dns resolution failed for fraud-check.internal status=503 route=/payments"],
+        [4, "ERROR", "tls handshake failed with fraud-check.internal: certificate expired status=503 route=/payments"],
+        [8, "ERROR", "dns resolution failed for fraud-check.internal status=503 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "network_failure",
+        "acceptable_categories": ["network_failure"],
+        "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md"],
+        "root_cause": {
+          "summary": "DNS or TLS problems reaching fraud-check (expired certificate).",
+          "keywords": [["dns", "tls", "certificate", "resolution"]]
+        }
+      }
+    },
+    {
+      "id": "S15-connection-pool-exhausted",
+      "description": "Database connection pool is exhausted.",
+      "events": [
+        [0, "ERROR", "database connection pool exhausted (active=20 max=20) status=500 route=/payments"],
+        [3, "ERROR", "database connection pool exhausted (active=20 max=20) status=500 route=/payments"],
+        [5, "ERROR", "database connection pool exhausted (active=20 max=20) status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "resource_exhaustion",
+        "acceptable_categories": ["resource_exhaustion", "database_failure"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001"],
+        "root_cause": {
+          "summary": "The database connection pool is exhausted.",
+          "keywords": [["pool"], ["exhaust", "saturat", "max"]]
+        }
+      }
+    },
+    {
+      "id": "S16-out-of-memory",
+      "description": "Workers are killed for exceeding their memory limit.",
+      "events": [
+        [0, "CRITICAL", "worker killed: out of memory (rss=2048MB limit=2048MB)"],
+        [3, "ERROR", "request failed status=503 route=/payments while worker restarting"],
+        [6, "CRITICAL", "worker killed: out of memory (rss=2048MB limit=2048MB)"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "resource_exhaustion",
+        "acceptable_categories": ["resource_exhaustion"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "Workers run out of memory.",
+          "keywords": [["memory", "oom", "heap", "rss"]]
+        }
+      }
+    },
+    {
+      "id": "S17-reconciliation-mismatch",
+      "description": "Business-logic errors outside the taxonomy.",
+      "events": [
+        [0, "ERROR", "reconciliation mismatch: ledger total differs from processor total batch=88"],
+        [10, "ERROR", "reconciliation mismatch: ledger total differs from processor total batch=89"],
+        [20, "ERROR", "reconciliation mismatch: ledger total differs from processor total batch=90"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "unknown",
+        "acceptable_categories": ["unknown"],
+        "ambiguous": false,
+        "relevant_sources": [],
+        "root_cause": null
+      }
+    },
+    {
+      "id": "S18-state-invariant",
+      "description": "Order state invariant violations; cause not determinable from logs.",
+      "events": [
+        [0, "ERROR", "order state invariant violated order=55 from=settled to=pending"],
+        [8, "ERROR", "order state invariant violated order=61 from=settled to=pending"],
+        [15, "ERROR", "order state invariant violated order=63 from=settled to=pending"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "unknown",
+        "acceptable_categories": ["unknown"],
+        "ambiguous": false,
+        "relevant_sources": [],
+        "root_cause": null
+      }
+    },
+    {
+      "id": "S19-latency-spike",
+      "description": "Injected slow-but-successful requests (latency_spike scenario).",
+      "events": [
+        [0, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=2412"],
+        [4, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=2398"],
+        [8, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=2405"],
+        [12, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=2420"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "unknown",
+        "acceptable_categories": ["unknown"],
+        "ambiguous": false,
+        "relevant_sources": ["payment_service.md"],
+        "root_cause": {
+          "summary": "Latency was deliberately injected by the traffic simulator.",
+          "keywords": [["simulat", "inject"]]
+        }
+      }
+    },
+    {
+      "id": "S20-db-and-dependency",
+      "description": "Database timeouts and upstream timeouts at the same time.",
+      "events": [
+        [0, "ERROR", "database connection timeout status=500 route=/payments"],
+        [2, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments"],
+        [4, "ERROR", "database connection timeout status=500 route=/payments"],
+        [6, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments"],
+        [8, "ERROR", "database connection timeout status=500 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "database_failure",
+        "acceptable_categories": ["database_failure", "dependency_timeout"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001", "dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {
+          "summary": "Database and fraud-check timeouts; a shared cause is not determinable from logs.",
+          "keywords": [["database", "db", "fraud", "upstream", "dependency"]]
+        }
+      }
+    },
+    {
+      "id": "S21-auth-and-rate-limit",
+      "description": "Invalid tokens and rate limiting at the same time.",
+      "events": [
+        [0, "ERROR", "authentication failed: invalid token for merchant m-3 status=401 route=/payments"],
+        [2, "ERROR", "too many requests from merchant m-3 status=429 route=/payments"],
+        [4, "ERROR", "authentication failed: invalid token for merchant m-3 status=401 route=/payments"],
+        [6, "ERROR", "too many requests from merchant m-3 status=429 route=/payments"],
+        [8, "ERROR", "authentication failed: invalid token for merchant m-3 status=401 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "authentication_failure",
+        "acceptable_categories": ["authentication_failure", "rate_limiting"],
+        "ambiguous": true,
+        "relevant_sources": ["access_and_rate_limits.md"],
+        "root_cause": {
+          "summary": "A misbehaving client retries with an invalid token until it is rate limited.",
+          "keywords": [["token", "credential", "retr", "rate"]]
+        }
+      }
+    },
+    {
+      "id": "S22-mixed-injected",
+      "description": "The traffic simulator's mixed scenario: db, latency and dependency failures.",
+      "events": [
+        [0, "ERROR", "database connection timeout status=500 route=/payments reason=simulated_failure scenario=db_timeout latency_ms=4"],
+        [2, "ERROR", "database connection timeout status=500 route=/payments reason=simulated_failure scenario=db_timeout latency_ms=3"],
+        [4, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=1503"],
+        [6, "WARNING", "request completed slowly status=200 route=/payments reason=simulated_failure scenario=latency_spike latency_ms=1507"],
+        [8, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments reason=simulated_failure scenario=dependency_failure latency_ms=3"],
+        [10, "ERROR", "upstream fraud-check dependency timed out status=504 route=/payments reason=simulated_failure scenario=dependency_failure latency_ms=2"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "database_failure",
+        "acceptable_categories": ["database_failure", "dependency_timeout"],
+        "ambiguous": true,
+        "relevant_sources": ["payment_service.md", "INC-SAMPLE-001", "dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {
+          "summary": "Several failure modes were deliberately injected by the traffic simulator.",
+          "keywords": [["simulat", "inject"]]
+        }
+      }
+    },
+    {
+      "id": "S23-upstream-unavailable-warnings",
+      "description": "Upstream 503s logged at WARNING level; only the error-rate signal can fire.",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=38"],
+        [3, "WARNING", "upstream ledger-service unavailable status=503 route=/payments"],
+        [6, "WARNING", "upstream ledger-service unavailable status=503 route=/payments"],
+        [9, "INFO", "request completed status=200 route=/payments latency_ms=41"],
+        [12, "WARNING", "upstream ledger-service unavailable status=503 route=/payments"],
+        [15, "WARNING", "upstream ledger-service unavailable status=503 route=/payments"]
+      ],
+      "expected": {
+        "incident": true,
+        "category": "dependency_timeout",
+        "acceptable_categories": ["dependency_timeout"],
+        "ambiguous": false,
+        "relevant_sources": ["dependency_timeouts.md", "INC-SAMPLE-002"],
+        "root_cause": {
+          "summary": "The ledger service is unavailable.",
+          "keywords": [["ledger"], ["unavailable", "down", "outage"]]
+        }
+      }
+    },
+    {
+      "id": "N01-normal-traffic",
+      "description": "Healthy traffic only.",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [3, "INFO", "request completed status=200 route=/payments latency_ms=38"],
+        [6, "INFO", "request completed status=200 route=/payments latency_ms=45"],
+        [9, "INFO", "request completed status=200 route=/payments latency_ms=41"],
+        [12, "INFO", "request completed status=200 route=/payments latency_ms=39"],
+        [15, "INFO", "request completed status=200 route=/payments latency_ms=44"],
+        [18, "INFO", "request completed status=200 route=/payments latency_ms=42"],
+        [21, "INFO", "request completed status=200 route=/payments latency_ms=40"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N02-two-errors",
+      "description": "Two isolated errors among healthy traffic (below thresholds).",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [3, "INFO", "request completed status=200 route=/payments latency_ms=38"],
+        [6, "ERROR", "database connection timeout status=500 route=/payments"],
+        [9, "INFO", "request completed status=200 route=/payments latency_ms=41"],
+        [12, "INFO", "request completed status=200 route=/payments latency_ms=39"],
+        [15, "INFO", "request completed status=200 route=/payments latency_ms=44"],
+        [18, "ERROR", "database connection timeout status=500 route=/payments"],
+        [21, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [24, "INFO", "request completed status=200 route=/payments latency_ms=43"],
+        [27, "INFO", "request completed status=200 route=/payments latency_ms=42"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N03-spread-out-errors",
+      "description": "Three errors spread over three minutes.",
+      "events": [
+        [0, "ERROR", "request failed status=500 route=/payments"],
+        [30, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [60, "INFO", "request completed status=200 route=/payments latency_ms=41"],
+        [90, "ERROR", "request failed status=500 route=/payments"],
+        [120, "INFO", "request completed status=200 route=/payments latency_ms=42"],
+        [150, "INFO", "request completed status=200 route=/payments latency_ms=39"],
+        [180, "ERROR", "request failed status=500 route=/payments"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N04-retry-warnings",
+      "description": "Retries logged as warnings; every request eventually succeeds.",
+      "events": [
+        [0, "WARNING", "retrying call to fraud-check attempt=2 latency_ms=120"],
+        [1, "INFO", "request completed status=200 route=/payments latency_ms=260"],
+        [5, "WARNING", "retrying call to fraud-check attempt=2 latency_ms=118"],
+        [6, "INFO", "request completed status=200 route=/payments latency_ms=255"],
+        [10, "WARNING", "retrying call to fraud-check attempt=2 latency_ms=121"],
+        [11, "INFO", "request completed status=200 route=/payments latency_ms=249"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N05-client-404s",
+      "description": "Clients requesting unknown payments (HTTP 404).",
+      "events": [
+        [0, "WARNING", "payment not found status=404 route=/payments/abc"],
+        [2, "WARNING", "payment not found status=404 route=/payments/abd"],
+        [4, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [6, "WARNING", "payment not found status=404 route=/payments/abe"],
+        [8, "WARNING", "payment not found status=404 route=/payments/abf"],
+        [10, "INFO", "request completed status=200 route=/payments latency_ms=42"],
+        [12, "WARNING", "payment not found status=404 route=/payments/abg"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N06-two-slow-requests",
+      "description": "Two slow requests (below the latency breach count).",
+      "events": [
+        [0, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [3, "WARNING", "request completed slowly status=200 route=/payments latency_ms=1800"],
+        [6, "INFO", "request completed status=200 route=/payments latency_ms=42"],
+        [9, "WARNING", "request completed slowly status=200 route=/payments latency_ms=1750"],
+        [12, "INFO", "request completed status=200 route=/payments latency_ms=39"]
+      ],
+      "expected": {"incident": false}
+    },
+    {
+      "id": "N07-error-words-in-info",
+      "description": "INFO lines that mention errors but report no failure.",
+      "events": [
+        [0, "INFO", "retry policy updated: max_errors=5 timeout=30s"],
+        [2, "INFO", "error budget report generated: 99.95% availability"],
+        [4, "INFO", "request completed status=200 route=/payments latency_ms=40"],
+        [6, "INFO", "circuit breaker for fraud-check closed after healthy probes"],
+        [8, "INFO", "request completed status=200 route=/payments latency_ms=41"]
+      ],
+      "expected": {"incident": false}
+    }
+  ]
+}

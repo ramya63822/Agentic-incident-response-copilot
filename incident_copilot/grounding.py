@@ -414,18 +414,80 @@ def rule_based_causes(
     return causes
 
 
+CONFIRMABLE_CLASSIFICATION_CONFIDENCE = ("high", "medium")
+_WITHHELD = "Root cause confirmation was withheld because "
+
+
+def hypothesis_matches_category(text: str, category: str | None) -> bool:
+    """True when the hypothesis describes a mechanism of ``category``.
+
+    Uses the classifier's own mechanism ("specific") rules on the
+    hypothesis text. This is a coarse, category-level consistency check: it
+    cannot tell two mechanisms within one category apart.
+    """
+    from incident_copilot.technical_classifier import (
+        PROFILE_BY_CATEGORY,
+        SPECIFIC,
+        TechnicalCategory,
+    )
+
+    try:
+        profile = PROFILE_BY_CATEGORY.get(TechnicalCategory(category))
+    except ValueError:
+        return False
+    if profile is None:
+        return False
+    return any(
+        rule.kind == SPECIFIC and rule.pattern.search(text or "")
+        for rule in profile.rules
+    )
+
+
+def _classification_blockers(technical: dict) -> list[str]:
+    category = technical.get("category") or technical.get("primary_category")
+    confidence = str(technical.get("confidence") or "none")
+    blockers = []
+    if not category or category == "unknown":
+        blockers.append(
+            _WITHHELD + "rule-based classification could not identify the "
+            "failure category, so the logs do not establish a failure mechanism."
+        )
+    elif technical.get("ambiguous"):
+        blockers.append(
+            _WITHHELD + f"rule-based classification is ambiguous between "
+            f"'{category}' and {', '.join(technical.get('ambiguous_with') or ['another category'])}."
+        )
+    elif confidence not in CONFIRMABLE_CLASSIFICATION_CONFIDENCE:
+        blockers.append(
+            _WITHHELD + f"rule-based classification confidence is '{confidence}'."
+        )
+    return blockers
+
+
 def verify_root_cause(
     model_claimed: bool,
     hypotheses: list[dict],
     historical_retrieved: bool,
+    technical: dict | None = None,
 ) -> dict:
-    """Decide whether a root cause may be reported as confirmed."""
+    """Decide whether a root cause may be reported as confirmed.
+
+    Requires a High-confidence hypothesis that cites current logs and no
+    retrieved historical incidents. When ``technical`` (the rule-based
+    classification) is supplied, as it always is in the investigation graph,
+    confirmation additionally requires a known, unambiguous category with at
+    least medium confidence, and a supporting hypothesis that describes a
+    mechanism of that category. Valid citations alone show that lines exist,
+    not that they establish the claimed cause. ``technical=None`` keeps the
+    original checks for direct callers.
+    """
     reasons: list[str] = []
-    supported = [
+    log_supported_high = [
         h["hypothesis"]
         for h in hypotheses
         if h["grounding"] == GROUNDING_LOG and h["confidence"] == "High"
     ]
+    supported = log_supported_high
 
     confirmed = bool(model_claimed)
     if not model_claimed:
@@ -438,12 +500,29 @@ def verify_root_cause(
                 "evidence was retrieved. Verify the cause against direct "
                 "evidence from the current incident."
             )
-        if not supported:
+        if not log_supported_high:
             confirmed = False
             reasons.append(
                 "Root cause confirmation was withheld because no "
                 "high-confidence hypothesis cites current-log evidence."
             )
+        if technical is not None:
+            blockers = _classification_blockers(technical)
+            category = technical.get("category") or technical.get("primary_category")
+            if log_supported_high and not blockers:
+                supported = [
+                    h for h in log_supported_high
+                    if hypothesis_matches_category(h, category)
+                ]
+                if not supported:
+                    blockers.append(
+                        _WITHHELD + "no log-supported high-confidence hypothesis "
+                        f"describes a '{category}' mechanism; the cited lines "
+                        "do not establish the claimed cause."
+                    )
+            if blockers:
+                confirmed = False
+                reasons.extend(blockers)
         if confirmed:
             reasons.append(
                 "Confirmed by a high-confidence hypothesis citing current-log "

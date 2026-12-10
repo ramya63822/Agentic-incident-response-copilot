@@ -11,6 +11,12 @@ Retrieval is metadata-aware:
   (general guidance is better than none) and ``filters_relaxed`` records
   this. Historical incidents are never relaxed: unrelated history is noise
   and would only bias the investigation.
+* when the classifier reports the category as ``unknown``, historical
+  incidents are not retrieved at all and runbooks are marked
+  ``general_guidance``. Embedding similarity alone does not separate
+  relevant from irrelevant documents well enough to justify presenting
+  past incidents as related (the evaluation found the distance ranges of
+  relevant and irrelevant documents overlap heavily).
 
 Every returned item carries a citation id (``RB-n`` / ``HI-n``) and source
 attribution (file, section or incident id, chunk index, relevance).
@@ -30,6 +36,7 @@ RESULT_KEYS = {SOURCE_RUNBOOK: "runbooks", SOURCE_HISTORICAL: "historical_incide
 CITATION_PREFIX = {SOURCE_RUNBOOK: "RB", SOURCE_HISTORICAL: "HI"}
 
 RELAXABLE_SOURCE_TYPES = (SOURCE_RUNBOOK,)
+UNKNOWN_CATEGORY = "unknown"
 
 CATEGORY_BOOST = 0.10
 SERVICE_BOOST = 0.05
@@ -169,7 +176,12 @@ def retrieve_evidence(
     if top_k < 1:
         raise ValueError("top_k must be at least 1")
 
-    category = None if category in (None, "unknown") else category
+    # An explicitly *unknown* category means the classifier found no failure
+    # mode. Similarity alone cannot tell which past incident matches, so
+    # historical incidents are excluded and runbooks are marked as general
+    # guidance. ``None`` (no classification supplied) keeps plain search.
+    category_unknown = category == UNKNOWN_CATEGORY
+    category = None if category in (None, UNKNOWN_CATEGORY) else category
     service = None if (service or "").strip() in GENERIC_SERVICES else service
 
     output: dict = {
@@ -179,9 +191,13 @@ def retrieve_evidence(
         "filters": {"category": category, "service": service},
         "filters_relaxed": [],
         "filtered_out": 0,
+        "category_unknown": category_unknown,
+        "excluded_source_types": [SOURCE_HISTORICAL] if category_unknown else [],
     }
 
     for source_type in SOURCE_TYPES:
+        if source_type in output["excluded_source_types"]:
+            continue
         candidates = [
             _to_evidence(result, category, service)
             for result in search_knowledge(
@@ -208,6 +224,7 @@ def retrieve_evidence(
         selected = kept[:top_k]
         for rank, item in enumerate(selected, start=1):
             item["citation_id"] = f"{CITATION_PREFIX[source_type]}-{rank}"
+            item["general_guidance"] = category_unknown
         output[RESULT_KEYS[source_type]] = selected
 
     return output

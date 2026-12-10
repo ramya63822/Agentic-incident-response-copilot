@@ -126,7 +126,12 @@ def test_simulated_payment_route_failure_is_payment_failure():
     result = classify_technical([simulated] * 3)
 
     assert result["category"] == "payment_failure"
-    assert result["confidence"] == "medium"
+    # A 5xx on the payments route is a generic symptom that application
+    # server failures share, so it is reported as ambiguous and low confidence
+    # (it was "medium" before the evaluation-driven reliability fixes).
+    assert result["confidence"] == "low"
+    assert result["ambiguous"] is True
+    assert "application_server_failure" in result["ambiguous_with"]
 
 
 def test_generic_server_error_has_low_confidence():

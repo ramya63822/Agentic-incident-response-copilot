@@ -1,0 +1,262 @@
+{
+  "version": "1.0",
+  "description": "Hand-written mock LLM responses used for OFFLINE evaluation. They are test fixtures, not outputs of any model. Some contain deliberate defects (noted in 'defects') so that grounding, citation checks and root-cause verification are exercised. Metrics computed from them measure the evaluation and verification pipeline, not LLM quality.",
+  "responses": {
+    "S01-payment-declines": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": []},
+      "defects": ["one fact cites a non-existent id (LOG-9)"],
+      "response": {
+        "incident_summary": "Repeated card declines from the payment processor.",
+        "observed_facts": [
+          {"statement": "Three charges were declined by the payment processor.", "evidence_ids": ["LOG-2", "LOG-3", "LOG-5"]},
+          {"statement": "The processor rejected transaction 8812.", "evidence_ids": ["LOG-4"]},
+          {"statement": "Decline rate rose after a processor configuration change.", "evidence_ids": ["LOG-9"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "The payment processor is declining charges for these cards (issuer declines).", "confidence": "Medium", "evidence_ids": ["LOG-2", "LOG-3", "LOG-5"], "missing_evidence": ["Processor decline reason distribution"]}
+        ],
+        "recommended_checks": ["Check processor status page [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S02-simulated-http-500": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": []},
+      "defects": [],
+      "response": {
+        "incident_summary": "Injected HTTP 500 failures on /payments.",
+        "observed_facts": [
+          {"statement": "Three requests failed with HTTP 500 marked reason=simulated_failure.", "evidence_ids": ["LOG-3", "LOG-4", "LOG-5"]},
+          {"statement": "Two requests succeeded before the failures.", "evidence_ids": ["LOG-1", "LOG-2"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "The failures were injected by the traffic simulator (simulated failure).", "confidence": "High", "evidence_ids": ["LOG-3", "LOG-4", "LOG-5"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Confirm the traffic simulator scenario"],
+        "root_cause_confirmed": false,
+        "limitations": ["Simulated evidence only."]
+      }
+    },
+    "S03-db-timeout": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": ["INC-SAMPLE-001"]},
+      "defects": ["claims a confirmed root cause although a historical incident was retrieved"],
+      "response": {
+        "incident_summary": "Database connection timeouts on /payments.",
+        "observed_facts": [
+          {"statement": "Three database connection timeouts returned HTTP 500.", "evidence_ids": ["LOG-2", "LOG-3", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "Database connections time out because the connection pool is saturated.", "confidence": "High", "evidence_ids": ["LOG-2", "LOG-3", "HI-1"], "missing_evidence": ["Connection pool metrics"]}
+        ],
+        "recommended_checks": ["Check pool saturation [RB-1]"],
+        "root_cause_confirmed": true,
+        "limitations": []
+      }
+    },
+    "S04-postgres-unreachable": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": ["INC-SAMPLE-001"]},
+      "defects": ["one uncited, unsupported fact about a deployment"],
+      "response": {
+        "incident_summary": "Postgres primary unreachable, plus a deadlock.",
+        "observed_facts": [
+          {"statement": "Connections to postgres at db-primary:5432 timed out twice.", "evidence_ids": ["LOG-1", "LOG-3"]},
+          {"statement": "A deadlock was detected on the payments table.", "evidence_ids": ["LOG-2"]},
+          "A deployment of payment-api happened at 08:55."
+        ],
+        "possible_causes": [
+          {"hypothesis": "The Postgres primary is overloaded or unreachable from payment-api.", "confidence": "Medium", "evidence_ids": ["LOG-1", "LOG-3"], "missing_evidence": ["Database host metrics"]},
+          {"hypothesis": "Lock contention on the payments table.", "confidence": "Low", "evidence_ids": ["LOG-2"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Check database health [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S05-fraud-check-timeout": {
+      "retrieved": {"runbooks": ["dependency_timeouts.md"], "historical_incidents": ["INC-SAMPLE-002"]},
+      "defects": ["main hypothesis cites only historical context, not current logs"],
+      "response": {
+        "incident_summary": "Upstream fraud-check timeouts.",
+        "observed_facts": [
+          {"statement": "Three requests failed with HTTP 504 waiting on fraud-check.", "evidence_ids": ["LOG-2", "LOG-3", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "fraud-check is overloaded and slower than the client timeout, as in a past incident.", "confidence": "High", "evidence_ids": ["HI-1"], "missing_evidence": ["fraud-check latency metrics"]}
+        ],
+        "recommended_checks": ["Follow dependency runbook [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S07-invalid-token": {
+      "retrieved": {"runbooks": ["access_and_rate_limits.md"], "historical_incidents": []},
+      "defects": ["first (top) hypothesis is wrong; the correct one is second"],
+      "response": {
+        "incident_summary": "Authentication failures for merchant m-19.",
+        "observed_facts": [
+          {"statement": "Four requests from merchant m-19 failed authentication with HTTP 401.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "The auth service database is unavailable.", "confidence": "Medium", "evidence_ids": [], "missing_evidence": ["Auth service health"]},
+          {"hypothesis": "Merchant m-19 is using an expired or revoked token.", "confidence": "Medium", "evidence_ids": ["LOG-1", "LOG-4"], "missing_evidence": ["Token issue/expiry time"]}
+        ],
+        "recommended_checks": ["Check token validity [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S09-too-many-requests": {
+      "retrieved": {"runbooks": ["access_and_rate_limits.md"], "historical_incidents": []},
+      "defects": [],
+      "response": {
+        "incident_summary": "Merchant m-42 is rate limited.",
+        "observed_facts": [
+          {"statement": "Four requests from m-42 were rejected with HTTP 429.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "Merchant m-42 exceeds its rate limit (too many requests).", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-2"], "missing_evidence": ["Merchant request volume"]}
+        ],
+        "recommended_checks": ["Review the merchant quota [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S11-unhandled-exception": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": []},
+      "defects": ["response is not valid JSON"],
+      "raw_response": "The root cause is a KeyError in the payments handler. {incomplete"
+    },
+    "S13-connection-refused": {
+      "retrieved": {"runbooks": ["dependency_timeouts.md"], "historical_incidents": []},
+      "defects": ["only hypothesis is wrong (blames overload instead of network refusal)"],
+      "response": {
+        "incident_summary": "Errors talking to ledger-service.",
+        "observed_facts": [
+          {"statement": "ledger-service refused connections twice and reset one.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "payment-api is sending too much traffic and is being throttled.", "confidence": "Medium", "evidence_ids": ["LOG-1"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Check ledger-service [RB-1]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S15-connection-pool-exhausted": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": ["INC-SAMPLE-001"]},
+      "defects": ["claims a confirmed root cause although a historical incident was retrieved"],
+      "response": {
+        "incident_summary": "Database connection pool exhausted.",
+        "observed_facts": [
+          {"statement": "The database connection pool reported 20 of 20 connections active three times.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "The database connection pool is exhausted (max=20).", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3"], "missing_evidence": ["Why connections are held"]}
+        ],
+        "recommended_checks": ["Check pool saturation [RB-1]"],
+        "root_cause_confirmed": true,
+        "limitations": []
+      }
+    },
+    "S16-out-of-memory": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": []},
+      "defects": [],
+      "response": {
+        "incident_summary": "Workers killed for running out of memory.",
+        "observed_facts": [
+          {"statement": "Two workers were killed for out of memory at the 2048MB limit.", "evidence_ids": ["LOG-1", "LOG-3"]},
+          {"statement": "A request failed with HTTP 503 during a worker restart.", "evidence_ids": ["LOG-2"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "Worker memory use reaches the 2048MB limit and the OOM killer terminates them.", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-3"], "missing_evidence": ["Memory growth profile"]}
+        ],
+        "recommended_checks": ["Inspect memory usage [RB-1]"],
+        "root_cause_confirmed": true,
+        "limitations": []
+      }
+    },
+    "S17-reconciliation-mismatch": {
+      "retrieved": {"runbooks": [], "historical_incidents": []},
+      "defects": [],
+      "response": {
+        "incident_summary": "Reconciliation totals do not match.",
+        "observed_facts": [
+          {"statement": "Three batches had ledger totals different from processor totals.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "A data synchronisation delay between ledger and processor.", "confidence": "Low", "evidence_ids": ["LOG-1"], "missing_evidence": ["Batch timing", "Raw totals"]}
+        ],
+        "recommended_checks": ["Compare raw batch totals"],
+        "root_cause_confirmed": false,
+        "limitations": ["Cause cannot be determined from these logs."]
+      }
+    },
+    "S18-state-invariant": {
+      "retrieved": {"runbooks": [], "historical_incidents": []},
+      "defects": ["confidently confirms an unverifiable root cause while citing valid log lines"],
+      "response": {
+        "incident_summary": "Orders moved from settled back to pending.",
+        "observed_facts": [
+          {"statement": "Three orders violated the settled-to-pending state invariant.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "A race condition in the order state machine.", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-2"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Review the state machine code"],
+        "root_cause_confirmed": true,
+        "limitations": []
+      }
+    },
+    "S19-latency-spike": {
+      "retrieved": {"runbooks": ["payment_service.md"], "historical_incidents": []},
+      "defects": [],
+      "response": {
+        "incident_summary": "Slow but successful requests.",
+        "observed_facts": [
+          {"statement": "Four requests completed slowly at about 2400 ms.", "evidence_ids": ["LOG-1", "LOG-2", "LOG-3", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "Latency was injected by the latency_spike simulation scenario.", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-4"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Confirm the simulator scenario"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S20-db-and-dependency": {
+      "retrieved": {"runbooks": ["payment_service.md", "dependency_timeouts.md"], "historical_incidents": ["INC-SAMPLE-001", "INC-SAMPLE-002"]},
+      "defects": [],
+      "response": {
+        "incident_summary": "Database and fraud-check timeouts at the same time.",
+        "observed_facts": [
+          {"statement": "Three database connection timeouts.", "evidence_ids": ["LOG-1", "LOG-3", "LOG-5"]},
+          {"statement": "Two fraud-check upstream timeouts.", "evidence_ids": ["LOG-2", "LOG-4"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "Database connection timeouts slow requests, which also time out the fraud-check call.", "confidence": "Medium", "evidence_ids": ["LOG-1", "LOG-2"], "missing_evidence": ["Request traces"]},
+          {"hypothesis": "fraud-check dependency is degraded independently.", "confidence": "Low", "evidence_ids": ["LOG-2", "HI-2"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Check database health [RB-1]", "Check fraud-check [RB-2]"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    },
+    "S22-mixed-injected": {
+      "retrieved": {"runbooks": ["payment_service.md", "dependency_timeouts.md"], "historical_incidents": ["INC-SAMPLE-001"]},
+      "defects": ["one fact cites a runbook as if it were an observation"],
+      "response": {
+        "incident_summary": "Several injected failure modes.",
+        "observed_facts": [
+          {"statement": "Database timeouts, slow requests and fraud-check timeouts all carry reason=simulated_failure.", "evidence_ids": ["LOG-1", "LOG-3", "LOG-5"]},
+          {"statement": "Connection pool saturation is a common cause of these symptoms.", "evidence_ids": ["RB-1"]}
+        ],
+        "possible_causes": [
+          {"hypothesis": "The traffic simulator is injecting a mixed failure scenario.", "confidence": "High", "evidence_ids": ["LOG-1", "LOG-5"], "missing_evidence": []}
+        ],
+        "recommended_checks": ["Confirm the simulator scenario"],
+        "root_cause_confirmed": false,
+        "limitations": []
+      }
+    }
+  }
+}

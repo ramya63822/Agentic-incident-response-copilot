@@ -25,3 +25,6 @@ data/chroma_db/
 # OS
 .DS_Store
 Thumbs.db
+
+# Generated evaluation output
+data/evaluation/results/

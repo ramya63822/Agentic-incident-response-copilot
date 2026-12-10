@@ -13,14 +13,34 @@ Each category has weighted regular-expression rules:
 * weight 2 - characteristic evidence (e.g. ``status=429``)
 * weight 1 - generic symptom (e.g. a bare ``status=500``)
 
+Each rule also has a *kind*: ``specific`` (describes a failure mechanism),
+``status`` (a characteristic HTTP status) or ``generic`` (a symptom shared by
+many failure modes, such as any 5xx or a bare "timeout").
+
 For every log line, a category scores the highest weight among its matching
-rules; a category's score is the sum over lines. The highest score wins;
-ties go to the more specific category (lower ``priority``).
+rules; a category's score is the sum over lines. **Explaining away:** generic
+matches only count on lines that no category explains with specific or
+status evidence, so a ubiquitous symptom cannot outvote real causes in mixed
+incidents. The highest score wins; ties go to the more specific category
+(lower ``priority``).
+
+Evidence is flagged **ambiguous** when any of these hold (each reason is
+reported in ``ambiguity_reasons``):
+
+1. the runner-up scores at least ``AMBIGUITY_RATIO`` of the top score;
+2. another category has its own non-generic evidence on separate lines
+   (at least ``COMPETING_MIN_LINES`` and ``COMPETING_MIN_SHARE`` of the top
+   category's lines) - two failure modes at once;
+3. most of the top category's lines also *describe* another category's
+   mechanism (for example a "database connection pool exhausted" line);
+4. no matched rule of the top category describes a failure mechanism (only
+   status codes or generic symptoms) and another category matches the same
+   lines - e.g. a bare ``status=503`` fits dependency and server failures.
 
 ``confidence_score`` is a transparent heuristic in [0, 1]:
 ``0.3 * coverage + 0.3 * margin_over_runner_up + 0.4 * rule_strength``.
-The label is capped by evidence quality: ambiguous or generic-only (weight 1)
-evidence is at most ``low``; only weight-3 evidence can be ``high``. It is **not** a
+The label is capped by evidence quality: ambiguous or generic-only evidence
+is at most ``low``; only weight-3 evidence can be ``high``. It is **not** a
 calibrated probability and has not been validated against labelled
 production incidents. Rule matches are signals, not a diagnosis.
 """
@@ -51,11 +71,23 @@ STRONG, MEDIUM, WEAK = 3, 2, 1
 SEVERITY_ORDER = ("Low", "Medium", "High", "Critical")
 
 
+SPECIFIC = "specific"  # describes the failure mechanism (e.g. "pool exhausted")
+STATUS = "status"      # characteristic HTTP status (e.g. status=429)
+GENERIC = "generic"    # symptom shared by many failure modes (e.g. any 5xx)
+
+
+@dataclass(frozen=True)
+class Rule:
+    pattern: re.Pattern[str]
+    weight: int
+    kind: str = SPECIFIC
+
+
 @dataclass(frozen=True)
 class CategoryProfile:
     category: TechnicalCategory
     description: str
-    rules: tuple[tuple[re.Pattern[str], int], ...]
+    rules: tuple[Rule, ...]
     # Lower wins ties: specific causes outrank generic symptoms.
     priority: int
     base_severity: str
@@ -70,12 +102,12 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.RESOURCE_EXHAUSTION,
         "Exhausted pools, memory, disk, threads or file handles",
         (
-            (_rx(r"pool (is )?exhausted|exhausted (connection )?pool"
-                 r"|out of memory|outofmemory|\boom(killed)?\b"
-                 r"|no space left|disk (is )?full|too many open files"
-                 r"|thread pool (is )?(full|saturated)"), STRONG),
-            (_rx(r"too many connections|memory limit|cpu throttl"
-                 r"|\bexhaust(ed|ion)\b|queue (is )?full"), MEDIUM),
+            Rule(_rx(r"pool (is )?exhausted|exhausted (connection )?pool"
+                     r"|out of memory|outofmemory|\boom(killed)?\b"
+                     r"|no space left|disk (is )?full|too many open files"
+                     r"|thread pool (is )?(full|saturated)"), STRONG),
+            Rule(_rx(r"too many connections|memory limit|cpu throttl"
+                     r"|\bexhaust(ed|ion)\b|queue (is )?full"), MEDIUM),
         ),
         priority=1,
         base_severity="Critical",
@@ -84,12 +116,12 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.DATABASE_FAILURE,
         "Database connectivity, query, lock or replication failures",
         (
-            (_rx(r"database (connection )?(timeout|unavailable|error|down)"
-                 r"|\bdb (connection )?(timeout|unavailable|error)"
-                 r"|deadlock|sqlstate|replication lag|scenario=db_"
-                 r"|could not connect to (the )?(database|postgres|mysql)"), STRONG),
-            (_rx(r"\bdatabase\b|\bsql\b|\bquery (failed|timeout)"
-                 r"|postgres|mysql|sqlite"), MEDIUM),
+            Rule(_rx(r"database (connection )?(timeout|unavailable|error|down)"
+                     r"|\bdb (connection )?(timeout|unavailable|error)"
+                     r"|deadlock|sqlstate|replication lag|scenario=db_"
+                     r"|could not connect to (the )?(database|postgres|mysql)"), STRONG),
+            Rule(_rx(r"\bdatabase\b|\bsql\b|\bquery (failed|timeout)"
+                     r"|postgres|mysql|sqlite"), MEDIUM),
         ),
         priority=2,
         base_severity="High",
@@ -98,13 +130,15 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.DEPENDENCY_TIMEOUT,
         "Upstream or downstream dependencies timing out or unavailable",
         (
-            (_rx(r"(upstream|downstream|dependency|third[- ]party)\b[^\n]*"
-                 r"(timed out|timeout|unavailable|not responding)"
-                 r"|gateway timeout|status=504\b|deadline exceeded"
-                 r"|scenario=dependency_"), STRONG),
-            (_rx(r"\bupstream\b|\bdependency\b|bad gateway|status=50[23]\b"
-                 r"|circuit (breaker )?open"), MEDIUM),
-            (_rx(r"timed out|\btimeout\b"), WEAK),
+            Rule(_rx(r"(upstream|downstream|dependency|third[- ]party)\b[^\n]*"
+                     r"(timed out|timeout|unavailable|not responding)"
+                     r"|gateway timeout|deadline exceeded"
+                     r"|scenario=dependency_"), STRONG),
+            Rule(_rx(r"status=504\b"), STRONG, STATUS),
+            Rule(_rx(r"\bupstream\b|\bdependency\b|bad gateway"
+                     r"|circuit (breaker )?open"), MEDIUM),
+            Rule(_rx(r"status=50[23]\b"), MEDIUM, STATUS),
+            Rule(_rx(r"timed out|\btimeout\b"), WEAK, GENERIC),
         ),
         priority=3,
         base_severity="High",
@@ -113,11 +147,11 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.NETWORK_FAILURE,
         "Connection resets, refused connections, DNS or TLS problems",
         (
-            (_rx(r"connection reset|econnreset|econnrefused|connection refused"
-                 r"|network (is )?unreachable|host unreachable|no route to host"
-                 r"|dns (lookup|resolution) failed|name resolution"
-                 r"|tls handshake|ssl handshake|broken pipe"), STRONG),
-            (_rx(r"\bsocket\b|packet loss|\bnetwork\b"), MEDIUM),
+            Rule(_rx(r"connection reset|econnreset|econnrefused|connection refused"
+                     r"|network (is )?unreachable|host unreachable|no route to host"
+                     r"|dns (lookup|resolution) failed|name resolution"
+                     r"|tls handshake|ssl handshake|broken pipe"), STRONG),
+            Rule(_rx(r"\bsocket\b|packet loss|\bnetwork\b"), MEDIUM),
         ),
         priority=4,
         base_severity="High",
@@ -126,10 +160,11 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.AUTHENTICATION_FAILURE,
         "Authentication or authorization failures",
         (
-            (_rx(r"unauthori[sz]ed|authentication failed|auth(entication)? error"
-                 r"|invalid (api )?(token|credentials|signature|api key)"
-                 r"|token expired|expired token|access denied"), STRONG),
-            (_rx(r"status=40[13]\b|forbidden"), MEDIUM),
+            Rule(_rx(r"unauthori[sz]ed|authentication failed|auth(entication)? error"
+                     r"|invalid (api )?(token|credentials|signature|api key)"
+                     r"|token expired|expired token|access denied"), STRONG),
+            Rule(_rx(r"forbidden"), MEDIUM),
+            Rule(_rx(r"status=40[13]\b"), MEDIUM, STATUS),
         ),
         priority=5,
         base_severity="Medium",
@@ -138,9 +173,10 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.RATE_LIMITING,
         "Requests rejected by rate limits, throttling or quotas",
         (
-            (_rx(r"rate limit(ed| exceeded)?|too many requests|quota exceeded"
-                 r"|throttl(ed|ing)"), STRONG),
-            (_rx(r"status=429\b|retry-after"), MEDIUM),
+            Rule(_rx(r"rate limit(ed| exceeded)?|too many requests|quota exceeded"
+                     r"|throttl(ed|ing)"), STRONG),
+            Rule(_rx(r"retry-after"), MEDIUM),
+            Rule(_rx(r"status=429\b"), MEDIUM, STATUS),
         ),
         priority=6,
         base_severity="Medium",
@@ -149,11 +185,13 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.PAYMENT_FAILURE,
         "Payment-processing failures (declines, charge or transaction errors)",
         (
-            (_rx(r"payment (declined|failed|rejected|error)|card declined"
-                 r"|charge failed|transaction failed|insufficient funds"
-                 r"|payment processor"), STRONG),
-            (_rx(r"route=/(payments|charge)\S*[^\n]*status=5\d\d"
-                 r"|status=5\d\d[^\n]*route=/(payments|charge)"), MEDIUM),
+            Rule(_rx(r"payment (declined|failed|rejected|error)|card declined"
+                     r"|charge failed|transaction failed|insufficient funds"
+                     r"|payment processor"), STRONG),
+            # A server error on the payments route is a symptom of almost any
+            # failure there, so it only counts when nothing more specific does.
+            Rule(_rx(r"route=/(payments|charge)\S*[^\n]*status=5\d\d"
+                     r"|status=5\d\d[^\n]*route=/(payments|charge)"), MEDIUM, GENERIC),
         ),
         priority=7,
         base_severity="High",
@@ -162,11 +200,11 @@ PROFILES: tuple[CategoryProfile, ...] = (
         TechnicalCategory.APPLICATION_SERVER_FAILURE,
         "Unhandled exceptions, crashes and generic server errors",
         (
-            (_rx(r"traceback|unhandled exception|stack trace|segmentation fault"
-                 r"|worker (crashed|died|exited)|nullpointer|panic:"
-                 r"|internal server error"), STRONG),
-            (_rx(r"\bexception\b|\bcrash(ed)?\b"), MEDIUM),
-            (_rx(r"status=5\d\d\b|\bhttp 5\d\d\b"), WEAK),
+            Rule(_rx(r"traceback|unhandled exception|stack trace|segmentation fault"
+                     r"|worker (crashed|died|exited)|nullpointer|panic:"
+                     r"|internal server error"), STRONG),
+            Rule(_rx(r"\bexception\b|\bcrash(ed)?\b"), MEDIUM),
+            Rule(_rx(r"status=5\d\d\b|\bhttp 5\d\d\b"), WEAK, GENERIC),
         ),
         priority=8,
         base_severity="High",
@@ -175,7 +213,12 @@ PROFILES: tuple[CategoryProfile, ...] = (
 
 PROFILE_BY_CATEGORY = {profile.category: profile for profile in PROFILES}
 
-AMBIGUITY_RATIO = 0.75
+# Ambiguity heuristics (see classify_technical). Values are design choices
+# documented in the README, not fitted parameters.
+AMBIGUITY_RATIO = 0.75       # runner-up score relative to the top score
+COMPETING_MIN_LINES = 2      # independent lines needed for a competing failure mode
+COMPETING_MIN_SHARE = 0.25   # ...and at least this share of the top category's lines
+OVERLAP_MIN_SHARE = 0.5      # top lines also *described* by another category (strictly more)
 DEFAULT_LATENCY_THRESHOLD_MS = 1000.0
 DEPENDENCY_NAME_PATTERN = _rx(
     r"(?:upstream|downstream)\s+(?!(?:dependency|service|request)\b)([a-z][\w.-]*)"
@@ -217,11 +260,27 @@ def _level_and_service(line: str) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _line_score(profile: CategoryProfile, line: str) -> int:
-    return max(
-        (weight for pattern, weight in profile.rules if pattern.search(line)),
-        default=0,
-    )
+@dataclass(frozen=True)
+class _Match:
+    raw_weight: int        # strongest matching rule of any kind
+    evidence_weight: int   # strongest matching non-generic rule (0 if none)
+    describes: bool        # a SPECIFIC (mechanism) rule matched
+
+
+def _line_matches(line: str) -> dict[TechnicalCategory, _Match]:
+    """Every category's matches on one line."""
+    result = {}
+    for profile in PROFILES:
+        hits = [rule for rule in profile.rules if rule.pattern.search(line)]
+        if hits:
+            result[profile.category] = _Match(
+                raw_weight=max(rule.weight for rule in hits),
+                evidence_weight=max(
+                    (rule.weight for rule in hits if rule.kind != GENERIC), default=0
+                ),
+                describes=any(rule.kind == SPECIFIC for rule in hits),
+            )
+    return result
 
 
 def _symptoms(lines: list[str], latency_threshold_ms: float) -> list[dict]:
@@ -292,6 +351,8 @@ def _unknown(lines: list[str], symptoms: list[dict], services: list[str]) -> dic
         "confidence": "none",
         "confidence_score": 0.0,
         "ambiguous": False,
+        "ambiguous_with": [],
+        "ambiguity_reasons": [],
         "supporting_evidence": [],
         "categories": [],
         "symptoms": symptoms,
@@ -328,40 +389,85 @@ def classify_technical(
     parsed = [_level_and_service(line) for line in lines]
     all_services = sorted({service for _, service in parsed if service})
 
+    # Scores use "explaining away": a generic symptom (any 5xx, a bare
+    # "timeout", a server error on the payments route) only counts on lines
+    # that no category explains with specific or status evidence. Raw scores
+    # (every match) are kept for transparency.
     scores: dict[TechnicalCategory, int] = {}
+    raw_scores: dict[TechnicalCategory, int] = {}
     matched: dict[TechnicalCategory, list[int]] = {}
+    raw_matched: dict[TechnicalCategory, list[int]] = {}
+    evidence_lines: dict[TechnicalCategory, set[int]] = {}
+    described_lines: dict[TechnicalCategory, set[int]] = {}
     strongest: dict[TechnicalCategory, int] = {}
 
     for index, line in enumerate(lines):
-        for profile in PROFILES:
-            weight = _line_score(profile, line)
+        matches = _line_matches(line)
+        explained = any(m.evidence_weight for m in matches.values())
+        for category, match in matches.items():
+            raw_scores[category] = raw_scores.get(category, 0) + match.raw_weight
+            raw_matched.setdefault(category, []).append(index)
+            if match.evidence_weight:
+                evidence_lines.setdefault(category, set()).add(index)
+            if match.describes:
+                described_lines.setdefault(category, set()).add(index)
+            weight = match.evidence_weight if explained else match.raw_weight
             if weight:
-                scores[profile.category] = scores.get(profile.category, 0) + weight
-                matched.setdefault(profile.category, []).append(index)
-                strongest[profile.category] = max(
-                    strongest.get(profile.category, 0), weight
-                )
+                scores[category] = scores.get(category, 0) + weight
+                matched.setdefault(category, []).append(index)
+                strongest[category] = max(strongest.get(category, 0), weight)
 
     if not scores:
         return _unknown(lines, symptoms, all_services)
 
     ranked = sorted(
-        scores,
+        raw_scores,
         key=lambda category: (
-            -scores[category], PROFILE_BY_CATEGORY[category].priority
+            -scores.get(category, 0),
+            -raw_scores[category],
+            PROFILE_BY_CATEGORY[category].priority,
         ),
     )
     top = ranked[0]
-    runner_up = ranked[1] if len(ranked) > 1 else None
+    runner_up = ranked[1] if len(ranked) > 1 and scores.get(ranked[1]) else None
     runner_up_score = scores[runner_up] if runner_up else 0
-    ambiguous = runner_up_score >= AMBIGUITY_RATIO * scores[top]
+    top_lines = set(matched[top])
+    generic_only = not evidence_lines.get(top)
+
+    # Ambiguity: any of four documented, independent signals.
+    ambiguity_reasons: list[str] = []
+    ambiguous_with: list[str] = []
+
+    def flag(category: TechnicalCategory, reason: str) -> None:
+        ambiguity_reasons.append(reason)
+        if category.value not in ambiguous_with:
+            ambiguous_with.append(category.value)
+
+    if runner_up and runner_up_score >= AMBIGUITY_RATIO * scores[top]:
+        flag(runner_up, f"'{runner_up.value}' scored {runner_up_score} against "
+                        f"{scores[top]} (comparable evidence).")
+    for other in ranked[1:]:
+        independent = evidence_lines.get(other, set()) - evidence_lines.get(top, set())
+        needed = max(COMPETING_MIN_LINES, COMPETING_MIN_SHARE * len(top_lines))
+        if len(independent) >= needed:
+            flag(other, f"'{other.value}' has its own evidence on {len(independent)} "
+                        "other line(s) (a second failure mode).")
+        overlap = described_lines.get(other, set()) & top_lines
+        if len(overlap) > OVERLAP_MIN_SHARE * len(top_lines):
+            flag(other, f"{len(overlap)} of {len(top_lines)} '{top.value}' line(s) "
+                        f"also describe '{other.value}'.")
+        if not described_lines.get(top) and set(raw_matched[other]) & top_lines:
+            flag(other, f"'{top.value}' rests only on status codes or generic "
+                        f"symptoms that also match '{other.value}'; no failure "
+                        "mechanism is described.")
+    ambiguous = bool(ambiguity_reasons)
 
     score, label = _confidence(
         scores[top],
         runner_up_score,
         len(matched[top]),
         len(lines),
-        strongest[top],
+        WEAK if generic_only else strongest[top],
         ambiguous,
     )
 
@@ -386,12 +492,14 @@ def classify_technical(
     categories = [
         {
             "category": category.value,
-            "score": scores[category],
-            "match_count": len(matched[category]),
+            "score": scores.get(category, 0),
+            "raw_score": raw_scores[category],
+            "match_count": len(matched.get(category, [])),
+            "explained_away": not scores.get(category),
             "description": PROFILE_BY_CATEGORY[category].description,
-            "evidence": [lines[i] for i in matched[category]][
-                :max_evidence_per_category
-            ],
+            "evidence": [
+                lines[i] for i in (matched.get(category) or raw_matched[category])
+            ][:max_evidence_per_category],
         }
         for category in ranked
     ]
@@ -405,9 +513,11 @@ def classify_technical(
             f"; runner-up '{runner_up.value}' scored {runner_up_score}"
         )
     explanation += "."
+    if generic_only:
+        explanation += " Only generic symptoms matched; confidence is capped at low."
     if ambiguous:
         explanation += (
-            " Evidence is ambiguous between these categories; "
+            " Evidence is ambiguous (" + " ".join(ambiguity_reasons) + "); "
             "confidence is capped at low."
         )
     explanation += (
@@ -423,6 +533,8 @@ def classify_technical(
         "confidence": label,
         "confidence_score": score,
         "ambiguous": ambiguous,
+        "ambiguous_with": ambiguous_with,
+        "ambiguity_reasons": ambiguity_reasons,
         "supporting_evidence": supporting,
         "categories": categories,
         "symptoms": symptoms,

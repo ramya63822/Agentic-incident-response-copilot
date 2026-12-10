@@ -348,20 +348,17 @@ def _request_report(client, model: str, investigation_input: dict) -> tuple[dict
     raise last_error
 
 
-def investigate_node(state: InvestigationState) -> dict:
-    """Investigate using Groq and retrieved evidence."""
+def build_investigation_input(state: InvestigationState) -> dict:
+    """Build the citation-labelled LLM input from classified, retrieved state.
 
-    api_key = os.getenv("GROQ_API_KEY")
-    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
-
-    if not api_key:
-        raise MissingAPIKeyError("GROQ_API_KEY is missing.")
-
+    Shared by :func:`investigate_node` and the offline evaluation harness,
+    so mocked responses are processed exactly like live ones.
+    """
     incident = state["incident"]
     retrieved = state.get("retrieved_evidence") or _empty_retrieval()
     catalog = grounding.build_evidence_catalog(state["current_logs"], retrieved)
 
-    investigation_input = {
+    return {
         "current_incident": {
             "title": incident.get("title", "Untitled incident"),
             "service": incident.get("service", "Unknown service"),
@@ -391,6 +388,18 @@ def investigate_node(state: InvestigationState) -> dict:
             "Do not confirm a root cause without direct evidence."
         ),
     }
+
+
+def investigate_node(state: InvestigationState) -> dict:
+    """Investigate using Groq and retrieved evidence."""
+
+    api_key = os.getenv("GROQ_API_KEY")
+    model = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL)
+
+    if not api_key:
+        raise MissingAPIKeyError("GROQ_API_KEY is missing.")
+
+    investigation_input = build_investigation_input(state)
 
     client = Groq(api_key=api_key)
 
@@ -438,6 +447,12 @@ def _system_limitations(
         notes.append("No relevant runbook or historical incident was retrieved.")
     elif not retrieved.get("runbooks"):
         notes.append("No relevant runbook was retrieved.")
+    if retrieved.get("category_unknown"):
+        notes.append(
+            "The failure category is unknown, so historical incidents were not "
+            "retrieved and any runbook shown is general guidance, not matched "
+            "to this failure."
+        )
     for source_type in retrieved.get("filters_relaxed", []) or []:
         notes.append(
             f"No {source_type.replace('_', ' ')} matched the incident's "
@@ -589,12 +604,14 @@ def verify_node(state: InvestigationState) -> dict:
             + ". Safe default values were applied."
         )
 
-    # Historical evidence or unsupported claims must never establish a root
-    # cause. Downgrade the AI's confirmation instead of crashing the workflow.
+    # Historical evidence, unsupported claims, or a cause the deterministic
+    # evidence does not establish must never be confirmed. Downgrade the AI's
+    # confirmation instead of crashing the workflow.
     verification = grounding.verify_root_cause(
         investigation_report["root_cause_confirmed"],
         hypotheses,
         historical_retrieved=bool(retrieved.get("historical_incidents")),
+        technical=technical or {},
     )
     investigation_report["root_cause_verification"] = verification
 
