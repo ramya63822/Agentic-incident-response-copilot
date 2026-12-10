@@ -13,6 +13,14 @@ from incident_copilot.monitor import (
 )
 
 from incident_copilot.incident_store import (
+    ALL_STATUSES,
+    ALLOWED_TRANSITIONS,
+    STATUS_RESOLVED,
+    add_incident_note,
+    assign_incident,
+    change_status,
+    list_correlated_incidents,
+    list_incident_events,
     record_incident,
     list_incidents,
     recover_stale_incidents,
@@ -84,6 +92,19 @@ st.set_page_config(
 
 st.title("🔎 Agentic Incident Response Copilot")
 
+engineer_name = st.sidebar.text_input(
+    "Engineer name",
+    value=st.session_state.get("engineer_name", ""),
+    help="Recorded in the incident timeline for every human action.",
+)
+st.session_state["engineer_name"] = engineer_name.strip()
+
+status_filter = st.sidebar.multiselect(
+    "Show incident statuses",
+    options=list(ALL_STATUSES),
+    default=list(ALL_STATUSES),
+)
+
 st.caption(
     "Monitor simulated services, detect incidents, "
     "retrieve operational evidence, and investigate failures using AI."
@@ -140,7 +161,13 @@ if log_text.strip():
     if monitor_result:
 
         # Save or update the active incident.
-        saved_incident = record_incident(monitor_result)
+        saved_incident = record_incident(
+            monitor_result,
+            max_evidence_lines=detection_settings.max_evidence_lines,
+            correlation_window_seconds=(
+                detection_settings.correlation_window_seconds
+            ),
+        )
 
         st.error("Incident detected!")
 
@@ -238,7 +265,11 @@ else:
 st.divider()
 st.subheader("2. Incident History")
 
-incidents = list_incidents(limit=50)
+incidents = [
+    incident
+    for incident in list_incidents(limit=50)
+    if incident["status"] in status_filter
+]
 
 # Preserve reports during Streamlit reruns.
 if "investigation_reports" not in st.session_state:
@@ -254,13 +285,13 @@ if incidents:
     active_count = sum(
         1
         for incident in incidents
-        if incident["status"] == "Active"
+        if incident["status"] not in ("Resolved", "Recovered")
     )
 
     recovered_count = sum(
         1
         for incident in incidents
-        if incident["status"] == "Recovered"
+        if incident["status"] in ("Resolved", "Recovered")
     )
 
     col1, col2, col3 = st.columns(3)
@@ -271,12 +302,12 @@ if incidents:
     )
 
     col2.metric(
-        "Active incidents",
+        "Open incidents",
         active_count,
     )
 
     col3.metric(
-        "Recovered incidents",
+        "Resolved / recovered",
         recovered_count,
     )
 
@@ -330,6 +361,59 @@ if incidents:
                     f"{saved['recovered_at']}"
                 )
 
+            st.write(
+                f"**Technical category (rule-based):** "
+                f"`{saved.get('technical_category', 'unknown')}`"
+            )
+
+            if saved.get("signals"):
+                st.write(
+                    "**Detection signals:** "
+                    + ", ".join(
+                        f"`{signal.get('signal')}`"
+                        for signal in saved["signals"]
+                    )
+                )
+
+            st.write(
+                f"**Detection cycles with new evidence:** "
+                f"{saved.get('occurrence_count', 1)}"
+            )
+
+            if saved.get("assigned_to"):
+                st.write(f"**Assigned to:** {saved['assigned_to']}")
+
+            if saved.get("acknowledged_at"):
+                st.write(
+                    f"**Acknowledged:** {saved['acknowledged_at']} "
+                    f"by {saved.get('acknowledged_by')}"
+                )
+
+            if saved.get("resolved_at"):
+                st.write(
+                    f"**Resolved:** {saved['resolved_at']} by "
+                    f"{saved.get('resolved_by')} — "
+                    f"{saved.get('resolution_summary')}"
+                )
+
+            correlation_id = saved.get("correlation_id")
+
+            if correlation_id:
+                related = [
+                    item for item in list_correlated_incidents(correlation_id)
+                    if item["id"] != incident_id
+                ]
+                st.write(f"**Correlation group:** `{correlation_id}`")
+                if related:
+                    st.caption(
+                        "Correlated incidents (same service, nearby in time): "
+                        + ", ".join(
+                            f"#{item['id']} {item['technical_category']} "
+                            f"({item['status']})"
+                            for item in related
+                        )
+                    )
+
             # --------------------------------------
             # Stored evidence
             # --------------------------------------
@@ -345,6 +429,92 @@ if incidents:
             else:
                 st.info(
                     "No evidence is stored for this incident."
+                )
+
+            # --------------------------------------
+            # Human incident response
+            # --------------------------------------
+
+            st.divider()
+            st.markdown("### Incident Response (engineer actions)")
+
+            actor = st.session_state.get("engineer_name", "")
+
+            if not actor:
+                st.info(
+                    "Enter your name in the sidebar to acknowledge, "
+                    "assign, annotate, or resolve incidents."
+                )
+
+            else:
+                next_statuses = ALLOWED_TRANSITIONS.get(
+                    saved["status"], ()
+                )
+
+                with st.form(f"status_form_{incident_id}"):
+                    new_status = st.selectbox(
+                        "Change status",
+                        options=list(next_statuses),
+                        key=f"new_status_{incident_id}",
+                    )
+                    resolution = st.text_input(
+                        "Resolution summary (required to resolve)",
+                        key=f"resolution_{incident_id}",
+                    )
+                    status_note = st.text_input(
+                        "Note (optional)",
+                        key=f"status_note_{incident_id}",
+                    )
+                    if st.form_submit_button("Update status"):
+                        try:
+                            change_status(
+                                incident_id,
+                                new_status,
+                                actor,
+                                note=status_note,
+                                resolution_summary=(
+                                    resolution
+                                    if new_status == STATUS_RESOLVED
+                                    else None
+                                ),
+                            )
+                            st.rerun()
+                        except ValueError as error:
+                            st.error(str(error))
+
+                col_note, col_assign = st.columns(2)
+
+                with col_note.form(f"note_form_{incident_id}"):
+                    note_text = st.text_area(
+                        "Add note", key=f"note_{incident_id}", height=80
+                    )
+                    if st.form_submit_button("Add note"):
+                        try:
+                            add_incident_note(incident_id, actor, note_text)
+                            st.rerun()
+                        except ValueError as error:
+                            st.error(str(error))
+
+                with col_assign.form(f"assign_form_{incident_id}"):
+                    assignee = st.text_input(
+                        "Assign to",
+                        value=saved.get("assigned_to") or actor,
+                        key=f"assignee_{incident_id}",
+                    )
+                    if st.form_submit_button("Assign"):
+                        try:
+                            assign_incident(incident_id, assignee, actor)
+                            st.rerun()
+                        except ValueError as error:
+                            st.error(str(error))
+
+            st.markdown("**Timeline**")
+
+            for event in list_incident_events(incident_id):
+                st.write(
+                    f"- `{event['created_at'][:19]}` "
+                    f"**{event['event_type']}** by {event['actor']}: "
+                    f"{event['message']}"
                 )
 
             # --------------------------------------

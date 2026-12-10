@@ -74,6 +74,7 @@ class DetectionSettings:
     error_rate_threshold: float = 0.5
     error_rate_min_requests: int = 6
     recovery_after_seconds: int = 30
+    correlation_window_seconds: int = 300
     max_evidence_lines: int = 50
 
     def __post_init__(self) -> None:
@@ -84,6 +85,7 @@ class DetectionSettings:
             "latency_breach_count",
             "error_rate_min_requests",
             "recovery_after_seconds",
+            "correlation_window_seconds",
             "max_evidence_lines",
         ):
             if getattr(self, name) < 1:
@@ -120,6 +122,9 @@ def get_detection_settings() -> DetectionSettings:
         ),
         recovery_after_seconds=_env_int(
             "IRC_RECOVERY_AFTER_SECONDS", defaults.recovery_after_seconds
+        ),
+        correlation_window_seconds=_env_int(
+            "IRC_CORRELATION_WINDOW_SECONDS", defaults.correlation_window_seconds
         ),
         max_evidence_lines=_env_int(
             "IRC_MAX_EVIDENCE_LINES", defaults.max_evidence_lines

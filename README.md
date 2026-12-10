@@ -10,7 +10,8 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 - **Generates service traffic:** A traffic simulator sends normal and failing requests so monitoring and investigation can be exercised without a production system.
 - **Detects incidents from multiple signals:** A rule-based monitor parses application logs and evaluates three signals: an error burst (by default 3+ errors within 60 seconds, the original rule), a latency breach (repeated requests above a latency threshold), and a failed-request error rate. All thresholds are configurable.
 - **Classifies incidents technically:** A deterministic, rule-based classifier assigns a failure category (payment, database, dependency timeout, authentication, rate limiting, application server, network, resource exhaustion, or unknown) with affected service, severity, a heuristic confidence, and the supporting log lines. This is separate from the existing evidence-provenance label (simulated / operational candidate / mixed).
-- **Persists incident history:** Incident records and their available evidence are stored in SQLite. The Streamlit dashboard displays recent, active, and recovered incidents.
+- **Persists, deduplicates and correlates incidents:** Incident records and evidence are stored in SQLite with versioned, backward-compatible migrations. Repeat detections with the same fingerprint (service + technical category) are merged into the open incident; incidents on the same service close together in time share a correlation ID.
+- **Supports human-in-the-loop response:** Engineers acknowledge, assign, annotate, mitigate, and resolve incidents from the dashboard. Status changes follow validated transitions and are recorded with the engineer's name in an incident timeline. Automatic recovery only closes incidents nobody has acknowledged.
 - **Retrieves operational context:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors.
 - **Runs an orchestrated investigation:** LangGraph coordinates four sequential stages: classification, evidence retrieval, LLM investigation, and report verification.
 - **Generates investigation reports:** A Groq-hosted LLM receives the current incident evidence, deterministic classification, and retrieved context to produce a structured report for engineer review.
@@ -94,7 +95,8 @@ incident-response-copilot-starter/
 │   ├── technical_classifier.py    # Rule-based technical failure categories
 │   ├── signal_detector.py         # Multi-signal detection (errors, latency, error rate)
 │   ├── log_events.py              # Structured log-line parsing
-│   ├── incident_store.py          # SQLite incident persistence
+│   ├── db.py                      # SQLite connection and schema migrations
+│   ├── incident_store.py          # Incident persistence, deduplication, lifecycle
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
 │   ├── evidence_retriever.py      # Retrieval interface
@@ -168,8 +170,10 @@ Thresholds are read from environment variables (or `.env`). Defaults reproduce t
 | `IRC_LATENCY_BREACH_COUNT` | 3 | Slow requests needed for the latency signal |
 | `IRC_ERROR_RATE_THRESHOLD` | 0.5 | Failed-request ratio for the error-rate signal |
 | `IRC_ERROR_RATE_MIN_REQUESTS` | 6 | Minimum requests before error rate is evaluated |
-| `IRC_RECOVERY_AFTER_SECONDS` | 30 | Quiet period before active incidents auto-recover |
-| `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines kept per detected incident |
+| `IRC_RECOVERY_AFTER_SECONDS` | 30 | Quiet period before unacknowledged incidents auto-recover |
+| `IRC_CORRELATION_WINDOW_SECONDS` | 300 | Time window for correlating incidents on one service |
+| `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines stored per incident |
+| `IRC_DB_PATH` | `data/incidents.db` | SQLite database location |
 
 ### Build or refresh the knowledge base
 
@@ -229,7 +233,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **101 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, the simulated payment API, monitoring, LangGraph nodes, graph integration, and Groq/report failure handling. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
+The latest recorded full-suite run completed with **117 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, and a headless Streamlit smoke test. Groq is always mocked; no API key is needed. Re-run the suite after code changes to confirm the current checkout's status.
 
 ## Investigation report contents
 
