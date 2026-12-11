@@ -78,6 +78,12 @@ When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grou
      - Keep the disclaimers (`DATASET_NOTE`, `OFFLINE_NOTE`) visible.
      - If the mock files change, update the hand-computed expectations in `tests/test_evaluation_runner.py`, which use their own small datasets.
 
+7. **Analytics**:
+   - **Module.** `incident_copilot/analytics.py` computes every dashboard figure from SQLite. The metric definitions in its docstring are the source of truth: the page and README mirror them.
+   - **Queries.** Each section is an aggregate query over the `_filtered()` CTE. `AnalyticsFilters.where()` builds parameterised SQL; never interpolate filter values. Durations use `julianday` (offset-aware) and exclude and count unparseable or negative values.
+   - **Missing data.** Undefined metrics return `None` (shown as N/A), never 0.
+   - **Page.** `pages/2_Analytics.py` is read-only and draws Altair charts. Severity uses one-hue sequential blues; other charts are single-colour.
+
 ## Testing conventions
 
 `tests/test_payment_api.py` swaps the API logger's handlers so tests never write to `data/logs`. `tests/test_app_smoke.py` runs `app.py` with Streamlit's `AppTest` against an isolated DB and log file.

@@ -25,7 +25,17 @@ An AI-assisted incident investigation prototype for a simulated payment service.
   - root-cause hypothesis quality.
 
   Rule-based and LLM metrics are kept separate. LLM evaluation runs offline on hand-written mock responses by default. Results export to JSON and CSV and appear on an Evaluation page in the dashboard.
-- **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, AI investigation report view, and the evaluation page.
+- **Analyses incident history:** An Analytics page calculates its figures from the stored incidents, timeline events and remediation records, showing:
+  - status counts;
+  - detection and closure trends;
+  - category and severity distributions;
+  - the most affected services;
+  - recurrence and correlation patterns;
+  - MTTD, MTTA and MTTR;
+  - remediation approval, execution and verification rates.
+
+  It can be filtered by date, category, severity, service and status. Metrics without the data they need show N/A.
+- **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, AI investigation report view, and the evaluation and analytics pages.
 
 ## Architecture
 
@@ -110,6 +120,7 @@ incident-response-copilot-starter/
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
 ├── run_evaluation.py              # Runs the evaluation and exports JSON/CSV
 ├── pages/1_Evaluation.py          # Streamlit evaluation dashboard page
+├── pages/2_Analytics.py           # Streamlit incident analytics page
 ├── requirements.txt
 ├── .env.example                   # Environment-variable template, if present
 ├── incident_copilot/
@@ -123,6 +134,7 @@ incident-response-copilot-starter/
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
 │   ├── evidence_retriever.py      # Query construction, metadata filtering, citations
+│   ├── analytics.py               # Incident analytics computed with SQLite aggregate queries
 │   ├── evaluation_dataset.py      # Loads/validates the labelled evaluation scenarios
 │   ├── evaluation_metrics.py      # Precision/recall/F1, confusion matrix, P@K/R@K, MRR
 │   ├── evaluation_runner.py       # Runs rule-based and LLM evaluations, exports results
@@ -274,7 +286,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **320 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
+The latest recorded full-suite run completed with **355 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
 
 ## Evaluation
 
@@ -378,6 +390,34 @@ The generated report is structured around:
 
 A model-generated hypothesis is not automatically a confirmed root cause. Engineers should compare each hypothesis with current incident evidence and perform any operational action through their normal review and approval process.
 
+## Incident analytics
+
+Open the **Analytics** page from the Streamlit sidebar (`pages/2_Analytics.py`). The page reads the SQLite database when it loads: it uses only records that already exist and never writes. Filters sit in one row above the charts: a detection date range (UTC, inclusive), category, severity, service and status. The remediation figures cover only the filtered incidents.
+
+| Section | How it is calculated |
+|---|---|
+| Summary | Counts by status. **Active** = open and not mitigated (Active, Acknowledged, Investigating). **Mitigated** = status Mitigated. **Resolved** = closed by an engineer. **Closed** = Resolved + Recovered (auto-closed after errors stopped). |
+| Trend | Incidents detected per day, by `created_at`, broken down by severity. Incidents closed per day, by the resolution or recovery date of incidents that are currently closed. Days with no incidents show as zero. Weekly buckets (starting Monday) are used automatically when the range exceeds 90 days, or can be chosen. |
+| Distribution | Counts by technical category and by severity, plus a category × severity table. |
+| Most affected services | Incidents per service, plus detection cycles (`occurrence_count`), closed incidents and distinct categories. |
+| Recurrence | **Repeat detections:** detection cycles merged into an already-open incident. **Recurring fingerprints:** a `service\|category` that has 2+ incident records, meaning the problem came back after closing. **Reopened:** incidents with a `reopened` timeline event. |
+| Correlation | Correlation groups with 2+ incidents, and how often category pairs occur together in those groups. |
+| **MTTD** | Mean of `created_at − first_seen`: the first logged error in the detection evidence to the incident record. It includes the monitor's polling delay, because monitoring runs when the dashboard refreshes. It cannot see failures that began before the first logged error. |
+| **MTTA** | Mean of `acknowledged_at − created_at`, over acknowledged incidents. |
+| **MTTR** | Mean of `resolved_at − created_at`, over incidents currently **Resolved**. A reopened incident counts from first detection to its latest resolution. |
+| Mean time to auto-recovery | Mean of `recovered_at − created_at`, over **Recovered** incidents. This is kept separate from MTTR because no human resolved them. |
+| Remediation rates | **Approval rate:** approved ÷ (approved + rejected). **Execution rate:** executed ÷ approved. **Execution success:** non-failed executions ÷ executions. **Verification success:** verified ÷ (verified + not recovered); pending and inconclusive checks are excluded. Also shown: mean time from approval to execution, a per-action table, and counts of verification attempts. |
+
+Handling of missing or bad data:
+- Durations are computed by SQLite's `julianday`, which normalises UTC offsets.
+- Records with a missing or unparseable timestamp, or a negative duration, are left out of a metric. The number excluded is shown next to it.
+- Each time metric shows its median and sample size alongside the mean, because a single long-running incident can dominate a mean.
+- A metric with no valid inputs shows **N/A**, never 0.
+- An empty database or a filter with no matches shows a message instead of charts.
+- A database that hasn't been migrated to the remediation tables reports remediation as unavailable.
+
+Every aggregate is a `GROUP BY` query over a single filtered subquery. The large evidence column is never read, and only per-incident durations come back to Python (for medians). Each chart has hover tooltips and a table view.
+
 ## Simulated remediation
 
 Each incident in the dashboard has a **Remediation (simulated, approval required)** panel.
@@ -431,6 +471,11 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 - Recovery verification relies on the payment-API log file and a simulated health flag. A "recovered" result means the logs in the observation window met the configured thresholds. It does not prove the action caused the recovery: stopping the failure injection has the same effect.
 - Engineer identity is the free-text name typed in the sidebar; there is no authentication or role-based authorisation for approvals.
 - Investigation reports are kept only in the Streamlit session and are not persisted.
+- Analytics are only as complete as the stored records:
+  - Mitigation time isn't reported; MTTD/MTTR reflect the simulated environment and the dashboard's polling, not real service-level performance.
+  - Incidents are counted once per record; detection cycles merged into an open incident are reported separately as repeat detections.
+  - Date filters use detection time (`created_at`), so "closed" counts only include incidents detected within the selected range.
+  - The analytics have not been benchmarked on large databases.
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.
 
 ## Security notes
