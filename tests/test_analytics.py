@@ -54,6 +54,7 @@ def test_empty_database_gives_zero_counts_and_na_metrics(isolated_db):
 
     assert result["summary"]["total"] == 0
     assert result["trend"]["periods"] == []
+    assert result["trend"]["closed_not_plotted"] == 0
     assert result["distribution"]["by_category"] == {}
     assert result["top_services"] == []
     for stats in result["time_metrics"].values():
@@ -244,6 +245,91 @@ def test_auto_granularity_switches_to_weeks_for_long_ranges(isolated_db):
     add(created=ts(days=120))
 
     assert compute()["trend"]["granularity"] == "week"
+
+
+def test_trend_includes_closures_after_the_latest_detection(isolated_db):
+    # Both detected on 2 November; closed 3 and 5 days later.
+    add(status="Resolved", created=ts(0), resolved=ts(days=3))
+    add(status="Recovered", created=ts(0), recovered=ts(days=5))
+
+    # No filter, and the Analytics page's default (first to last detection date).
+    detected_on = date(2026, 11, 2)
+    for filters in ({}, {"start_date": detected_on, "end_date": detected_on}):
+        result = compute(**filters)
+        days = {p["period"]: p for p in result["trend"]["periods"]}
+
+        assert list(days) == [f"2026-11-0{d}" for d in range(2, 8)]
+        assert [p["detected"] for p in days.values()] == [2, 0, 0, 0, 0, 0]
+        assert [p["closed"] for p in days.values()] == [0, 0, 0, 1, 0, 1]
+        assert result["trend"]["closed_not_plotted"] == 0
+        # The summary and durations do not depend on the trend range.
+        assert result["summary"]["total"] == 2 and result["summary"]["closed"] == 2
+        assert result["time_metrics"]["mttr"]["mean_seconds"] == pytest.approx(3 * 86400)
+
+
+def test_trend_end_date_still_excludes_later_detections(isolated_db):
+    add(status="Resolved", created=ts(0), resolved=ts(days=4))
+    add(created=ts(days=2))                                        # outside the filter
+    add(status="Resolved", created=ts(days=2), resolved=ts(days=3))  # outside the filter
+
+    periods = compute(end_date=date(2026, 11, 2))["trend"]["periods"]
+
+    assert periods[-1]["period"] == "2026-11-06"
+    assert sum(p["detected"] for p in periods) == 1
+    assert sum(p["closed"] for p in periods) == 1
+
+
+def test_weekly_trend_includes_later_closing_week(isolated_db):
+    add(status="Resolved", created=ts(0), resolved=ts(days=16))  # Wednesday, week 3
+
+    trend = an.compute_analytics(granularity="week")["trend"]
+
+    assert [(p["period"], p["detected"], p["closed"]) for p in trend["periods"]] == [
+        ("2026-11-02", 1, 0), ("2026-11-09", 0, 0), ("2026-11-16", 0, 1),
+    ]
+
+
+def test_reopened_incident_does_not_extend_the_trend(isolated_db):
+    add(status="Investigating", created=ts(0), resolved=ts(days=9))  # stale value
+
+    trend = compute()["trend"]
+
+    assert [p["period"] for p in trend["periods"]] == ["2026-11-02"]
+    assert trend["periods"][0]["closed"] == 0
+
+
+def test_trend_counts_closures_it_cannot_plot(isolated_db):
+    add(status="Resolved", resolved=None)
+    add(status="Recovered", recovered="t1")                  # unparseable
+    add(status="Resolved", resolved=ts(days=-5))             # before any detection
+    add(status="Resolved", resolved=ts(days=1))
+
+    result = compute()
+
+    assert [(p["period"], p["closed"]) for p in result["trend"]["periods"]] == [
+        ("2026-11-02", 0), ("2026-11-03", 1),
+    ]
+    assert result["trend"]["closed_not_plotted"] == 3
+    assert result["summary"]["closed"] == 4
+
+
+def test_trend_with_missing_detection_dates(isolated_db):
+    add(status="Resolved", created="t1", resolved=ts(days=1))
+
+    trend = compute()["trend"]
+
+    # The closure is still plotted; the undated detection is not guessed.
+    assert [(p["period"], p["detected"], p["closed"]) for p in trend["periods"]] == [
+        ("2026-11-03", 0, 1),
+    ]
+
+
+def test_trend_without_any_usable_dates(isolated_db):
+    add(status="Resolved", created="t1", resolved=None)
+
+    trend = compute()["trend"]
+
+    assert trend["periods"] == [] and trend["closed_not_plotted"] == 1
 
 
 def test_invalid_granularity(isolated_db):

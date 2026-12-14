@@ -1,6 +1,6 @@
 # Agentic Incident Response Copilot
 
-An AI-assisted incident investigation prototype for a simulated payment service. The project detects recurring application errors, stores incident evidence, retrieves operational knowledge, and uses an LLM to prepare structured investigation reports for engineer review.
+An AI-assisted incident investigation prototype for a simulated payment service. The project detects recurring application errors, stores incident evidence, retrieves operational knowledge, and uses an LLM to prepare structured investigation reports for engineer review. It also runs engineer-approved simulated remediation, evaluates its own pipeline against labelled scenarios, and reports incident analytics such as MTTD and MTTR from its stored records.
 
 > **Project scope:** This is a development/portfolio prototype running against a simulated payment service and sample operational knowledge. It does not make production changes, restart real services, roll back deployments, or remediate anything automatically. Its remediation workflow runs only predefined **simulated** actions, and only after an engineer explicitly approves each one.
 
@@ -10,7 +10,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
 - **Generates service traffic:** A traffic simulator sends normal and failing requests so monitoring and investigation can be exercised without a production system.
 - **Detects incidents from multiple signals:** A rule-based monitor parses application logs and evaluates three signals: an error burst (by default 3+ errors within 60 seconds, the original rule), a latency breach (repeated requests above a latency threshold), and a failed-request error rate. All thresholds are configurable.
 - **Classifies incidents technically:** A deterministic, rule-based classifier assigns a failure category (payment, database, dependency timeout, authentication, rate limiting, application server, network, resource exhaustion, or unknown) with affected service, severity, a heuristic confidence, and the supporting log lines. This is separate from the existing evidence-provenance label (simulated / operational candidate / mixed).
-- **Persists, deduplicates and correlates incidents:** Incident records and evidence are stored in SQLite with versioned, backward-compatible migrations. Repeat detections with the same fingerprint (service + technical category) are merged into the open incident; incidents on the same service close together in time share a correlation ID.
+- **Persists, deduplicates and correlates incidents:** Incident records and evidence are stored in SQLite with versioned, backward-compatible migrations. Repeat detections with the same fingerprint (service + technical category) are merged into the open incident. A detection with no error newer than a just-closed incident of the same fingerprint does not reopen it as a duplicate; only newer errors open a recurrence. Incidents on the same service close together in time share a correlation ID.
 - **Supports human-in-the-loop response:** Engineers acknowledge, assign, annotate, mitigate, and resolve incidents from the dashboard. Status changes follow validated transitions and are recorded with the engineer's name in an incident timeline. Automatic recovery only closes incidents nobody has acknowledged.
 - **Offers safe, simulated remediation:** For each incident, a deterministic engine recommends actions from a fixed allowlist (restart the payment service, recover database connectivity, recover an upstream dependency), labelled with risk, reason, expected outcome, risks and supporting log lines. An engineer must explicitly approve an action before it runs. It then runs only against simulated components, and recovery is verified against the service logs written afterwards. Approvals, rejections, executions and verifications are stored in SQLite and in the incident timeline.
 - **Retrieves operational context with metadata:** Sentence Transformers creates embeddings for runbook and historical-incident content; ChromaDB stores and searches the resulting vectors. Knowledge chunks are tagged with failure categories, services, titles and sections. Retrieval searches runbooks and historical incidents separately, filters out chunks tagged for a different category or service, and boosts matching ones. Every retrieved item carries a citation id and source attribution.
@@ -25,16 +25,15 @@ An AI-assisted incident investigation prototype for a simulated payment service.
   - root-cause hypothesis quality.
 
   Rule-based and LLM metrics are kept separate. LLM evaluation runs offline on hand-written mock responses by default. Results export to JSON and CSV and appear on an Evaluation page in the dashboard.
-- **Analyses incident history:** An Analytics page calculates its figures from the stored incidents, timeline events and remediation records, showing:
-  - status counts;
-  - detection and closure trends;
-  - category and severity distributions;
-  - the most affected services;
-  - recurrence and correlation patterns;
-  - MTTD, MTTA and MTTR;
-  - remediation approval, execution and verification rates.
+- **Analyses incident history:** An interactive Analytics dashboard calculates its figures from the stored incidents, timeline events and remediation records, showing:
+  - total, active, mitigated, resolved and closed incidents;
+  - detection and closure trends by day or week, with detections broken down by severity;
+  - category and severity distributions, and the most affected services;
+  - recurring and reopened incidents, and correlation patterns;
+  - mean and median time to detect (MTTD), acknowledge (MTTA), resolve (MTTR) and auto-recover;
+  - remediation approval, execution and verification success rates.
 
-  It can be filtered by date, category, severity, service and status. Metrics without the data they need show N/A.
+  It can be filtered by date, category, severity, service and status. Metrics without the data they need show N/A. See [Incident analytics](#incident-analytics) for the definitions.
 - **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, AI investigation report view, and the evaluation and analytics pages.
 
 ## Architecture
@@ -43,48 +42,48 @@ An AI-assisted incident investigation prototype for a simulated payment service.
                   Simulated payment traffic
                             |
                             v
-                 FastAPI Payment Service
-                  /payments  /demo/failure
+                 FastAPI payment service
+                /payments  /demo/failure  /health
                             |
                             v
-                     Application logs
+                    Application logs
                             |
                             v
-              Rule-based log monitor / detector
-                (3 or more errors / 60 seconds)
+               Rule-based log monitor
+       (error burst, latency breach, error rate)
                             |
                             v
-                   SQLite incident store
+                  SQLite incident store
+      incidents, timeline events, remediation records
+                            |
+        +-------------------+--------------------+
+        |                   |                    |
+        v                   v                    v
+ LangGraph            Remediation engine    Analytics
+ investigation        (simulated only)      (SQL aggregates)
+ 1. Classify          1. Recommend          - counts, trends
+ 2. Retrieve          2. Engineer approves  - distributions
+    (ChromaDB RAG)    3. Execute            - recurrence
+ 3. Investigate       4. Verify recovery    - MTTD, MTTA, MTTR
+    (Groq LLM)                              - remediation rates
+ 4. Verify report     Each step is saved
+                      back to SQLite
+        |                   |                    |
+        +-------------------+--------------------+
                             |
                             v
-                 LangGraph investigation
-                            |
-              +-------------+-------------+
-              |             |             |
-              v             v             v
-          Classify       Retrieve     Investigate
-       current logs    ChromaDB RAG    Groq LLM
-              |         /       \         |
-              |    Runbooks   Historical  |
-              |               incidents   |
-              +-------------+-------------+
-                            |
-                            v
-                    Verify report schema
-                            |
-                            v
-                 Streamlit incident dashboard
-                            |
-                            v
-         Remediation engine (allowlisted, simulated)
-   recommend -> engineer approval -> execute -> verify recovery
+                   Streamlit dashboard
+     Main page (incidents, reports, remediation)
+        Analytics page        Evaluation page
 ```
+
+Monitoring runs inside the main dashboard page, each time that page loads or reruns; it is not a separate background process. An engineer starts each investigation. Investigation reports are shown in the dashboard and are not written to SQLite. The evaluation framework runs separately, on its own labelled scenarios rather than on stored incidents.
 
 ### LangGraph investigation stages
 
 1. **Classify** — applies the deterministic provenance classifier (checks for the `reason=simulated_failure` marker) and the rule-based technical classifier. The technical category is added to the retrieval query and LLM input, and is attached to the report by code rather than by the model.
-2. **Retrieve** — builds a focused query (incident title and service, technical category and its description, symptoms, and de-duplicated log messages with timestamps, request ids, UUIDs and amounts removed), then retrieves runbook and historical-incident chunks filtered and ranked by category and service. Retrieval failures are recorded as limitations instead of aborting the investigation.
-3. **Investigate** — sends the incident, classifications, citation-labelled log lines and retrieved context to the configured Groq model, with a per-request timeout and retries, and parses its JSON response.
+2. **Retrieve** — builds a focused query (incident title and service, technical category and its description, symptoms, and de-duplicated log messages with timestamps, request ids, UUIDs and amounts removed), then retrieves runbook and historical-incident chunks filtered and ranked by category and service. Retrieval failures, including an unreadable ChromaDB store, are recorded as limitations instead of aborting the investigation; the rest of the dashboard keeps working.
+3. **Investigate** — sends the incident, classifications, citation-labelled log lines and retrieved context to the configured Groq model, with a per-request timeout and retries, and parses its JSON response. Only the most recent `IRC_LLM_MAX_LOG_LINES` stored log lines (default 20) are investigated, because long-running incidents accumulate up to 50 lines and a 50-line request exceeded Groq's on-demand token limit for `openai/gpt-oss-20b` during testing (HTTP 413). The report states how many lines were left out. Groq's server-side `json_validate_failed` response is retried like any other malformed JSON.
 4. **Verify** — checks required report fields and data types, then grounds the report:
    - observed facts must cite valid evidence ids (a transparent word-overlap match against log lines is the fallback); facts without support move to `unsupported_claims`;
    - each AI hypothesis is labelled `log_supported`, `context_only` or `unsupported`; hypotheses not supported by current logs have their confidence capped at Low, and invented citation ids are reported;
@@ -100,7 +99,7 @@ Historical incidents and runbooks are context for an investigation; they are not
 |---|---|
 | Language | Python 3.11 |
 | API and service simulation | FastAPI, Uvicorn |
-| Dashboard | Streamlit |
+| Dashboard and charts | Streamlit, Altair, pandas |
 | Workflow orchestration | LangGraph |
 | LLM inference | Groq API |
 | Retrieval and embeddings | ChromaDB, Sentence Transformers (`all-MiniLM-L6-v2`) |
@@ -112,17 +111,18 @@ Historical incidents and runbooks are context for an investigation; they are not
 
 ```text
 incident-response-copilot-starter/
-├── app.py                         # Streamlit dashboard
+├── app.py                         # Streamlit main page: monitoring, incidents, investigation
 ├── report_view.py                 # Dashboard rendering of classifications and reports
 ├── remediation_view.py            # Dashboard remediation panel (approve/execute/verify)
 ├── payment_api.py                 # Simulated payment-service API
 ├── traffic_simulator.py           # Generates normal and failure traffic
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
 ├── run_evaluation.py              # Runs the evaluation and exports JSON/CSV
-├── pages/1_Evaluation.py          # Streamlit evaluation dashboard page
-├── pages/2_Analytics.py           # Streamlit incident analytics page
-├── requirements.txt
-├── .env.example                   # Environment-variable template, if present
+├── pages/
+│   ├── 1_Evaluation.py            # Evaluation dashboard page
+│   └── 2_Analytics.py             # Incident analytics dashboard page (filters, charts, metrics)
+├── requirements.txt               # Direct dependencies, pinned to tested versions
+├── CLAUDE.md                      # Architecture and conventions for AI coding assistants
 ├── incident_copilot/
 │   ├── incident_detector.py       # Repeated-error detection rules
 │   ├── incident_classifier.py     # Evidence-provenance classification (simulated vs. other)
@@ -134,7 +134,7 @@ incident-response-copilot-starter/
 │   ├── investigation_engine.py    # Dashboard-facing investigation entry point
 │   ├── investigation_graph.py     # LangGraph workflow and report verification
 │   ├── evidence_retriever.py      # Query construction, metadata filtering, citations
-│   ├── analytics.py               # Incident analytics computed with SQLite aggregate queries
+│   ├── analytics.py               # Incident metrics, trends and filters (SQLite queries)
 │   ├── evaluation_dataset.py      # Loads/validates the labelled evaluation scenarios
 │   ├── evaluation_metrics.py      # Precision/recall/F1, confusion matrix, P@K/R@K, MRR
 │   ├── evaluation_runner.py       # Runs rule-based and LLM evaluations, exports results
@@ -144,10 +144,11 @@ incident-response-copilot-starter/
 │   ├── simulated_environment.py   # Simulated components the actions operate on
 │   ├── vector_store.py            # ChromaDB and embedding operations
 │   ├── document_processor.py      # Knowledge chunking, front matter and section metadata
-│   ├── log_parser.py              # Log parsing and analysis
+│   ├── log_parser.py              # Keyword log triage for manual intake
+│   ├── sample_data.py             # Loads the bundled sample log
 │   ├── monitor.py                 # Reads logs and invokes detection
-│   ├── schemas.py                 # Shared data structures
-│   └── config.py                  # Project configuration
+│   ├── schemas.py                 # Typed incident data model
+│   └── config.py                  # Detection, remediation and model settings
 ├── data/
 │   ├── logs/                      # Simulated service logs
 │   ├── runbooks/                  # Operational guidance documents
@@ -155,19 +156,19 @@ incident-response-copilot-starter/
 │   ├── evaluation/                # Labelled scenarios, mock LLM responses, results/ (generated)
 │   ├── chroma_db/                 # Generated vector database (local)
 │   └── incidents.db               # Generated SQLite database (local)
-└── tests/                         # Unit, integration, and failure-path tests
+└── tests/                         # Unit, integration, failure-path and dashboard tests
 ```
 
-Generated files and some optional helper scripts may differ by checkout. The source modules and test files in the repository are the definitive reference for the current implementation.
+Paths marked as generated are created locally and are not in Git. The source modules and test files in the repository are the definitive reference for the current implementation.
 
 ## Requirements
 
-- Windows, macOS, or Linux
 - Python 3.11 recommended
+- Windows (developed and tested on Windows 11; macOS and Linux have not been tested)
 - A Groq API key for live LLM investigations
 - Internet access for the first download of the embedding model and for Groq API requests
 
-Install the dependencies from `requirements.txt`. The project uses LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Streamlit, Uvicorn, `python-dotenv`, and Pytest.
+`requirements.txt` lists only the packages the project uses directly, pinned to the versions the test suite was last run with: LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Pydantic, Uvicorn, Streamlit, Altair, pandas, `python-dotenv`, and Pytest and HTTPX for the tests. Their own dependencies, including PyTorch, are installed automatically and are not pinned.
 
 ## Setup on Windows PowerShell
 
@@ -183,10 +184,10 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
-If PowerShell blocks virtual-environment activation, call the environment's Python directly:
+If PowerShell blocks virtual-environment activation, call the environment's Python directly, replacing `python` with `.\.venv\Scripts\python.exe` in the commands in this README. For example:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
 ### Configure the Groq API
@@ -200,9 +201,9 @@ GROQ_MODEL=openai/gpt-oss-20b
 
 `GROQ_MODEL` is optional; the investigation module defaults to `openai/gpt-oss-20b` when it is not set. Keep `.env` private and do not commit API keys to Git.
 
-### Detection settings (optional)
+### Detection, LLM and remediation settings (optional)
 
-Thresholds are read from environment variables (or `.env`). Defaults reproduce the original behaviour.
+Settings are read from environment variables (or `.env`). The detection defaults keep the original rule of 3 errors within 60 seconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -220,6 +221,7 @@ Thresholds are read from environment variables (or `.env`). Defaults reproduce t
 | `IRC_LLM_TIMEOUT_SECONDS` | 30 | Timeout for each Groq request |
 | `IRC_LLM_MAX_ATTEMPTS` | 2 | Attempts for timeouts, rate limits, server errors and malformed JSON |
 | `IRC_LLM_RETRY_BACKOFF_SECONDS` | 1 | Linear back-off between transport retries |
+| `IRC_LLM_MAX_LOG_LINES` | 20 | Most recent stored log lines sent to the LLM and grounded (older lines are reported as omitted) |
 | `IRC_REMEDIATION_APPROVAL_TTL_SECONDS` | 900 | An approval must be executed within this time |
 | `IRC_REMEDIATION_COOLDOWN_SECONDS` | 120 | Minimum gap between runs of the same action on the same target |
 | `IRC_REMEDIATION_MAX_EXECUTIONS` | 3 | Remediation executions allowed per incident |
@@ -230,7 +232,7 @@ Thresholds are read from environment variables (or `.env`). Defaults reproduce t
 
 ### Build or refresh the knowledge base
 
-Run this when adding or changing runbooks or historical-incident documents, and once after updating to this version (chunks now carry category, service and section metadata):
+Run this once after installation, because the vector index is generated locally and is not in Git. Run it again after adding or changing runbooks or historical-incident documents:
 
 ```powershell
 python rebuild_knowledge_base.py
@@ -274,7 +276,7 @@ Every injected failure is logged with `reason=simulated_failure` and a `scenario
 python -m streamlit run app.py
 ```
 
-Open the local URL printed by Streamlit in your browser. The traffic simulator produces requests for the payment API; the monitor reads the generated logs, records detected incidents, and the dashboard displays the incident history. Select an incident in the dashboard to run its AI investigation.
+Open the local URL printed by Streamlit in your browser. The traffic simulator sends requests to the payment API, which writes them to its log. Each time the main page loads or reruns, the monitor checks the last 60 seconds of that log and records any incident it detects, so refresh the page while traffic is running. Expand an incident to review it, run its AI investigation or open its remediation panel. The **Evaluation** and **Analytics** pages are in the sidebar.
 
 > Run `python -m streamlit` rather than a standalone `streamlit` command if multiple Python installations or virtual environments are present. This helps ensure Streamlit uses the same environment where project dependencies are installed.
 
@@ -286,7 +288,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **355 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked; no API key is needed.
+The latest recorded full-suite run completed with **383 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
 
 ## Evaluation
 
@@ -312,7 +314,7 @@ Results go to `data/evaluation/results/`, which is git-ignored and can be change
 
 Each scenario stores compact `[offset, level, message]` events, which are expanded into log lines in the payment API's format. Labels are the incident flag, primary and acceptable categories, the ambiguity flag, relevant knowledge-base documents, and root-cause keyword groups. A root cause is `null` when it can't be determined from the logs.
 
-**Held-out set.** `data/evaluation/holdout_scenarios.json` holds 16 more scenarios: 14 incidents (5 ambiguous) and 2 with no incident. They use different wording and failure mixes. They were written and labelled *before* the reliability fixes below and were never used to design them, so they check whether the fixes generalise. No mock LLM responses exist for them, so evaluate them with `--llm skip`.
+**Held-out set.** `data/evaluation/holdout_scenarios.json` holds 16 more scenarios: 14 incidents (4 ambiguous) and 2 with no incident. They use different wording and failure mixes. They were written and labelled *before* the reliability fixes below and were never used to design them, so they check whether the fixes generalise. No mock LLM responses exist for them, so evaluate them with `--llm skip`.
 
 **Rule-based section** (no LLM):
 - **Detection:** precision, recall, F1 and accuracy of multi-signal detection, using the default thresholds and no lookback filter.
@@ -366,7 +368,7 @@ The first evaluation run exposed four problems. Each fix below targets the mecha
 
 How to read these results:
 - **The development-set gains are optimistic.** The development set was used to diagnose the problems. The held-out set is the fairer check: there, ambiguity recall rose from 0.5 to 1.0 with precision unchanged, and retrieval noise for its unknown-category incident fell to zero. Classification accuracy on the held-out set did not change; H12 (MySQL "too many connections") is still classified as `resource_exhaustion` rather than the labelled `database_failure`, which is an acceptable alternative.
-- **A new false positive:** S06 (calls that "exceeded 3000ms budget" with HTTP 503) is now flagged ambiguous against my label. None of the rules describe that wording, so the classifier only sees a 503. I didn't add a rule for that wording, because it would only fit this dataset.
+- **A new false positive:** S06 (calls that "exceeded 3000ms budget" with HTTP 503) is now flagged ambiguous, although it is labelled unambiguous. None of the rules describe that wording, so the classifier only sees a 503. No rule was added for that wording, because it would only fit this dataset.
 - **One cause is still confirmed.** S16 (out of memory) stays confirmed: its category is clear and its hypothesis names the mechanism. Confirmation now depends more on the deterministic classifier, so classifier mistakes can also block or allow confirmations.
 - **Detection results are not meaningful.** The negative scenarios are easy to separate, so the perfect detection scores tell you little.
 - **Behaviour change in the dashboard:** the default simulated failure (generic HTTP 500 on /payments) is now classified as ambiguous `payment_failure` with low confidence. As a result, the simulated remediation engine raises the risk of *Restart payment service* to High, which requires a written justification.
@@ -392,31 +394,47 @@ A model-generated hypothesis is not automatically a confirmed root cause. Engine
 
 ## Incident analytics
 
-Open the **Analytics** page from the Streamlit sidebar (`pages/2_Analytics.py`). The page reads the SQLite database when it loads: it uses only records that already exist and never writes. Filters sit in one row above the charts: a detection date range (UTC, inclusive), category, severity, service and status. The remediation figures cover only the filtered incidents.
+Open the **Analytics** page from the Streamlit sidebar (`pages/2_Analytics.py`). Its calculations live in `incident_copilot/analytics.py`. Every figure is computed from the SQLite records when the page loads or a filter changes. The page never changes incident or remediation records, and nothing on it is hard-coded.
+
+### Filters
+
+| Filter | Behaviour |
+|---|---|
+| Date range | Detection date (`created_at`) in UTC, inclusive. Defaults to the full range of stored incidents. |
+| Category, severity, service, status | Multi-select, listing only values present in the database. An empty selection means no filter. |
+| Trend by | Auto, day or week. Affects only the trend charts. |
+
+Filters combine with AND and apply to every section: remediation figures, for example, cover only the filtered incidents.
+
+### Metric definitions
 
 | Section | How it is calculated |
 |---|---|
 | Summary | Counts by status. **Active** = open and not mitigated (Active, Acknowledged, Investigating). **Mitigated** = status Mitigated. **Resolved** = closed by an engineer. **Closed** = Resolved + Recovered (auto-closed after errors stopped). |
-| Trend | Incidents detected per day, by `created_at`, broken down by severity. Incidents closed per day, by the resolution or recovery date of incidents that are currently closed. Days with no incidents show as zero. Weekly buckets (starting Monday) are used automatically when the range exceeds 90 days, or can be chosen. |
+| Incident trend | Incidents detected per day, by `created_at`, broken down by severity. Incidents closed per day, by the resolution or recovery date of incidents that are currently closed. Days with no incidents show as zero. Weekly buckets (starting Monday) are used automatically when the range exceeds 90 days, or can be chosen. The two dates are independent: the chart extends past the selected range when a selected incident closed later. Closed incidents that cannot be plotted, for example because the closing date is missing, are counted in a note above the chart. |
 | Distribution | Counts by technical category and by severity, plus a category × severity table. |
 | Most affected services | Incidents per service, plus detection cycles (`occurrence_count`), closed incidents and distinct categories. |
-| Recurrence | **Repeat detections:** detection cycles merged into an already-open incident. **Recurring fingerprints:** a `service\|category` that has 2+ incident records, meaning the problem came back after closing. **Reopened:** incidents with a `reopened` timeline event. |
-| Correlation | Correlation groups with 2+ incidents, and how often category pairs occur together in those groups. |
+| Recurrence | **Repeat detections:** detection cycles that added new evidence to an already-open incident. **Recurring fingerprints:** a `service\|category` that has 2+ incident records, meaning the problem came back after closing. **Reopened:** incidents with a `reopened` timeline event. |
+| Correlation | Groups of 2+ incidents that share a correlation ID (same service, close together in time), and how often category pairs occur together in those groups. |
 | **MTTD** | Mean of `created_at − first_seen`: the first logged error in the detection evidence to the incident record. It includes the monitor's polling delay, because monitoring runs when the dashboard refreshes. It cannot see failures that began before the first logged error. |
-| **MTTA** | Mean of `acknowledged_at − created_at`, over acknowledged incidents. |
+| **MTTA** | Mean of `acknowledged_at − created_at`, over acknowledged incidents. Moving an unacknowledged incident straight to a later status also records an acknowledgement at that moment. |
 | **MTTR** | Mean of `resolved_at − created_at`, over incidents currently **Resolved**. A reopened incident counts from first detection to its latest resolution. |
-| Mean time to auto-recovery | Mean of `recovered_at − created_at`, over **Recovered** incidents. This is kept separate from MTTR because no human resolved them. |
+| Mean time to auto-recovery | Mean of `recovered_at − created_at`, over **Recovered** incidents. This is kept separate from MTTR because no human resolved them. Recovery is recorded when the main page next runs after errors stop, so the time includes any period when the dashboard was closed. |
 | Remediation rates | **Approval rate:** approved ÷ (approved + rejected). **Execution rate:** executed ÷ approved. **Execution success:** non-failed executions ÷ executions. **Verification success:** verified ÷ (verified + not recovered); pending and inconclusive checks are excluded. Also shown: mean time from approval to execution, a per-action table, and counts of verification attempts. |
 
-Handling of missing or bad data:
+### Missing and invalid data
+
 - Durations are computed by SQLite's `julianday`, which normalises UTC offsets.
-- Records with a missing or unparseable timestamp, or a negative duration, are left out of a metric. The number excluded is shown next to it.
+- Records with a missing or unparseable timestamp, or a negative duration, are left out of a metric. For MTTD, MTTA, MTTR and auto-recovery, the number excluded is shown next to the metric.
 - Each time metric shows its median and sample size alongside the mean, because a single long-running incident can dominate a mean.
 - A metric with no valid inputs shows **N/A**, never 0.
 - An empty database or a filter with no matches shows a message instead of charts.
-- A database that hasn't been migrated to the remediation tables reports remediation as unavailable.
+- If the remediation tables are missing, remediation is reported as unavailable. If no remediation was decided for the filtered incidents, a message replaces the rates.
+- A footer line counts data gaps in the filtered incidents, such as unparseable timestamps and unknown categories.
 
-Every aggregate is a `GROUP BY` query over a single filtered subquery. The large evidence column is never read, and only per-incident durations come back to Python (for medians). Each chart has hover tooltips and a table view.
+### Implementation
+
+Counting and grouping are done in SQLite, with filter values passed as query parameters. The large evidence column is never read; only grouped results and individual durations (needed for medians) are returned to Python. Charts are built with Altair and have hover tooltips, and the underlying figures are also available as tables or summary metrics. An expander on the page shows the full metric definitions from the analytics module.
 
 ## Simulated remediation
 
@@ -460,9 +478,9 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
 - The knowledge base contains project runbooks and historical examples. Retrieved historical incidents provide context, not proof.
 - LLM output can be incomplete or incorrect. Grounding checks that cited evidence exists and that facts relate to log lines; it does not prove that a statement correctly interprets that evidence. The word-overlap fallback can accept loosely related statements or reject correct paraphrases.
-- Retrieval relevance is measured only on 21 labelled synthetic scenarios over a small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
-- The evaluation dataset is small (30 scenarios), synthetic, and labelled by the same author who wrote the classification rules and the mock LLM responses, so it can share their blind spots. No live-LLM evaluation results are recorded in this repository.
-- Current monitoring is log/rule based. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
+- Retrieval relevance is measured only on 34 labelled synthetic scenarios (21 development, 13 held-out) over a small fictional knowledge base (three runbooks, two historical incidents). Category/service filtering depends on hand-written tags; untagged documents are treated as general guidance.
+- The evaluation datasets are small (30 development and 16 held-out scenarios), synthetic, and labelled by the same author who wrote the classification rules and the mock LLM responses, so they can share the same blind spots. No live-LLM evaluation results are recorded in this repository.
+- Current monitoring is log/rule based and runs only while the main dashboard page is being loaded or refreshed. Failures that fall outside the lookback window between refreshes are missed. Production metrics, distributed tracing, and external observability integrations are not part of the demonstrated prototype.
 - Technical classification uses keyword/field rules. Its confidence value is a transparent heuristic (evidence coverage, margin over the runner-up category, rule strength), not a calibrated probability, and it has not been validated against labelled production incidents.
 - The rule kinds (specific, status, generic) and the ambiguity thresholds (0.75 score ratio; 2 lines and 25% for a competing failure mode; more than 50% of lines for overlapping descriptions) are design choices. They were not fitted or validated on real incidents. Wording that no rule covers (for example "exceeded budget") is invisible to the classifier.
 - Root-cause confirmation relies on the rule-based classifier. If the classifier is wrong, a correct confirmation can be blocked or an incorrect one allowed. The check that a hypothesis matches the category is lexical and works only at category level.
@@ -476,6 +494,11 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
   - Incidents are counted once per record; detection cycles merged into an open incident are reported separately as repeat detections.
   - Date filters use detection time (`created_at`), so "closed" counts only include incidents detected within the selected range.
   - The analytics have not been benchmarked on large databases.
+- Investigations analyse only the most recent `IRC_LLM_MAX_LOG_LINES` evidence lines, so an earlier, different failure pattern in a long-running incident can be missed (the report says how many lines were omitted). On Groq's on-demand tier (8000 tokens per minute for `openai/gpt-oss-20b`), two investigations in the same minute can still be rate-limited; the dashboard then shows the deterministic fallback report.
+- The Groq SDK retries some failed requests on its own before the configured `IRC_LLM_MAX_ATTEMPTS` apply, so a slow investigation can take longer than `IRC_LLM_TIMEOUT_SECONDS`; live calls of 38–44 seconds were observed with the 30-second default.
+- A corrupted SQLite file, or one locked by another process beyond the 10-second busy timeout, stops the main and Analytics pages with Streamlit's error view. Writes are transactional, so no partial records are saved.
+- The embedding model is still loaded when the app starts. Unlike a damaged ChromaDB store, a missing model (not cached and not downloadable) is not handled separately; that case has not been tested.
+- On narrow windows the Analytics filter boxes truncate selected values, and the sidebar labels the main page "app" (the file name).
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.
 
 ## Security notes

@@ -53,6 +53,40 @@ def test_dashboard_status_change_records_actor(isolated_db, recent_incident_log)
     assert incident["acknowledged_by"] == "alice"
 
 
+def test_dashboard_does_not_recreate_incident_after_resolving(
+    isolated_db, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    app.run()
+    incident_id = incident_store.list_incidents()[0]["id"]
+
+    app.sidebar.text_input[0].input("alice").run()
+    app.selectbox(key=f"new_status_{incident_id}").select("Resolved")
+    app.text_input(key=f"resolution_{incident_id}").input("Pool resized")
+    app.button(key=f"FormSubmitter:status_form_{incident_id}-Update status").click().run()
+
+    assert not app.exception
+    incidents = incident_store.list_incidents()
+    assert [(i["id"], i["status"]) for i in incidents] == [(incident_id, "Resolved")]
+    assert not any("Incident detected" in e.value for e in app.error)
+    assert any(f"No new errors since incident #{incident_id}" in i.value for i in app.info)
+
+
+def test_status_filter_that_hides_everything_is_not_reported_as_no_data(
+    isolated_db, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    app.run()
+    assert len(incident_store.list_incidents()) == 1
+
+    app.sidebar.multiselect[0].set_value([]).run()
+
+    assert not app.exception
+    messages = [i.value for i in app.info]
+    assert any("No saved incidents match the selected statuses" in m for m in messages)
+    assert not any("No incidents have been saved yet" in m for m in messages)
+
+
 def _grounded_report(fallback=False):
     from incident_copilot import investigation_graph as graph
 

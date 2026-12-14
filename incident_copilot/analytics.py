@@ -31,6 +31,10 @@ and counted, never guessed.
   Negative durations (clock skew or inconsistent records) are excluded and
   counted. Medians are reported next to means because a few long incidents
   dominate a mean.
+* **Trend** - incidents detected per period by ``created_at`` and closed per
+  period by ``resolved_at`` or ``recovered_at``. The two dates are independent:
+  the series extends to the latest closing date of the selected incidents, even
+  when that is after the last detection or the end of the date filter.
 * **Recurrence** - *repeat detections*: detection cycles merged into an
   already-open incident (``occurrence_count - 1``); *recurring fingerprints*:
   a ``service|category`` fingerprint with two or more incident records (the
@@ -205,16 +209,30 @@ def incident_trend(connection, filters: AnalyticsFilters,
     """Incidents detected and closed per day or week, zero-filled.
 
     Detected uses ``created_at``; closed uses ``resolved_at`` or
-    ``recovered_at`` of incidents that are currently closed.
+    ``recovered_at`` of incidents that are currently closed. The date filter
+    selects incidents by detection date, so the series runs on past its end
+    when a selected incident closed later. ``closed_not_plotted`` counts closed
+    incidents with no usable closing date, or one outside the series.
     """
     prefix, params = _filtered(filters)
-    bounds = connection.execute(
+    closed_statuses = ", ".join("?" for _ in CLOSED_STATUSES)
+    detected_bounds = connection.execute(
         prefix + "SELECT MIN(date(created_at)), MAX(date(created_at)) FROM f", params
     ).fetchone()
-    if not bounds[0]:
-        return {"granularity": granularity or "day", "periods": []}
-    first = filters.start_date or date.fromisoformat(bounds[0])
-    last = filters.end_date or date.fromisoformat(bounds[1])
+    closed_bounds = connection.execute(
+        prefix + "SELECT MIN(date(COALESCE(resolved_at, recovered_at))), "
+        "MAX(date(COALESCE(resolved_at, recovered_at))), COUNT(*) FROM f "
+        f"WHERE status IN ({closed_statuses})",
+        [*params, *CLOSED_STATUSES],
+    ).fetchone()
+    closed_total = closed_bounds[2]
+    if not (detected_bounds[0] or closed_bounds[0]):
+        return {"granularity": granularity or "day", "periods": [],
+                "closed_not_plotted": closed_total}
+    first = filters.start_date or date.fromisoformat(detected_bounds[0] or closed_bounds[0])
+    last = filters.end_date or date.fromisoformat(detected_bounds[1] or closed_bounds[1])
+    if closed_bounds[1]:
+        last = max(last, date.fromisoformat(closed_bounds[1]))
     if granularity is None:
         granularity = "week" if (last - first).days > WEEKLY_THRESHOLD_DAYS else "day"
     if granularity not in ("day", "week"):
@@ -233,7 +251,7 @@ def incident_trend(connection, filters: AnalyticsFilters,
         row["p"]: row["n"]
         for row in connection.execute(
             prefix + f"SELECT {closed_period} AS p, COUNT(*) AS n FROM f "
-            f"WHERE status IN ({', '.join('?' for _ in CLOSED_STATUSES)}) "
+            f"WHERE status IN ({closed_statuses}) "
             "AND p IS NOT NULL GROUP BY p",
             [*params, *CLOSED_STATUSES],
         )
@@ -251,7 +269,9 @@ def incident_trend(connection, filters: AnalyticsFilters,
             "closed": closed.get(key, 0),
             **{severity: by_severity.get(severity, 0) for severity in SEVERITIES},
         })
-    return {"granularity": granularity, "periods": periods}
+    plotted = sum(period["closed"] for period in periods)
+    return {"granularity": granularity, "periods": periods,
+            "closed_not_plotted": closed_total - plotted}
 
 
 def distribution(connection, filters: AnalyticsFilters) -> dict:

@@ -20,21 +20,40 @@ EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 # Load the local embedding model.
 embedding_model = SentenceTransformer(EMBEDDING_MODEL)
 
-# Create a persistent ChromaDB client.
-client = chromadb.PersistentClient(
-    path=str(CHROMA_DIR)
-)
 
-collection = client.get_or_create_collection(
-    name=COLLECTION_NAME,
-    metadata={"hnsw:space": "cosine"},
-)
+def _open_collection():
+    """Open the persistent collection; return ``(collection, error)``.
 
+    A damaged store must not stop modules that import this one (the
+    dashboard imports it at start-up): the error is kept and raised when
+    the knowledge base is used, where retrieval failures are non-fatal.
+    """
+    try:
+        client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+        return client.get_or_create_collection(
+            name=COLLECTION_NAME,
+            metadata={"hnsw:space": "cosine"},
+        ), None
+    except Exception as exc:  # noqa: BLE001 - any store failure
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+collection, collection_error = _open_collection()
+
+
+def _require_collection():
+    if collection is None:
+        raise RuntimeError(
+            f"Knowledge base unavailable ({collection_error}). Remove "
+            f"{CHROMA_DIR} and run python rebuild_knowledge_base.py."
+        )
+    return collection
 
 
 def index_documents() -> int:
     """Rebuild the knowledge base using current document chunks."""
 
+    collection = _require_collection()
     chunks = build_chunks()
 
     # Remove old records to prevent stale chunks.
@@ -89,6 +108,7 @@ def search_knowledge(
     if not 0 <= max_distance <= 2:
         raise ValueError("max_distance must be between 0 and 2")
 
+    collection = _require_collection()
     count = collection.count()
 
     if count == 0:

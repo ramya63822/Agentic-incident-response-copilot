@@ -334,6 +334,114 @@ def test_persistent_timeout_raises_unavailable(llm, retrieval):
     assert llm.sleeps == [1.0, 2.0]
 
 
+def json_validation_error():
+    """Groq's JSON-mode 400 when the model's output is not valid JSON.
+
+    Body copied from a real response seen during end-to-end testing.
+    """
+    body = {"error": {
+        "message": "Failed to validate JSON. Please adjust your prompt. "
+                   "See 'failed_generation' for more details.",
+        "type": "invalid_request_error",
+        "code": "json_validate_failed",
+        "failed_generation": "",
+    }}
+    return groq.BadRequestError(
+        "Error code: 400",
+        response=httpx.Response(400, request=_REQUEST, json=body), body=body,
+    )
+
+
+def test_server_side_json_validation_failure_is_retried(llm, retrieval):
+    llm.outputs = [json_validation_error(), GROUNDED_REPORT]
+
+    report = run()
+
+    assert report["llm"]["attempts"] == 2
+    assert llm.sleeps == []  # malformed output is retried immediately
+
+
+def test_persistent_server_side_json_failure_is_a_response_error(llm, retrieval):
+    llm.outputs = [json_validation_error()]
+
+    with pytest.raises(graph_module.LLMResponseError, match="invalid JSON"):
+        run()
+    assert len(llm.calls) == graph_module.DEFAULT_LLM_MAX_ATTEMPTS
+
+
+def test_other_bad_requests_are_not_retried(llm, retrieval):
+    body = {"error": {"code": "model_not_found", "message": "no such model"}}
+    llm.outputs = [groq.BadRequestError(
+        "Error code: 400",
+        response=httpx.Response(400, request=_REQUEST, json=body), body=body,
+    )]
+
+    with pytest.raises(graph_module.LLMUnavailableError, match="BadRequestError"):
+        run()
+    assert len(llm.calls) == 1
+
+
+def _sent_log_lines(call):
+    sent = json.loads(call["messages"][1]["content"].split("\n", 1)[1])
+    return [entry["line"] for entry in sent["current_log_evidence"]]
+
+
+def _long_incident(count=50):
+    lines = [
+        f"2026-10-27T10:{i // 60:02d}:{i % 60:02d}Z ERROR payment-api "
+        "database connection timeout status=500 route=/payments"
+        for i in range(count)
+    ]
+    return {**INCIDENT, "evidence": lines}, lines
+
+
+def test_long_incident_sends_only_the_most_recent_log_lines(llm, retrieval):
+    # A 50-line incident exceeded Groq's on_demand token limit (HTTP 413),
+    # so long-running incidents could never be investigated.
+    incident, lines = _long_incident()
+    llm.outputs = [GROUNDED_REPORT]
+
+    report = run(incident)
+
+    assert _sent_log_lines(llm.calls[0]) == lines[-graph_module.DEFAULT_LLM_MAX_LOG_LINES:]
+    assert len(report["evidence_sources"]["current_logs"]) == 20
+    assert any("Only the 20 most recent of 50 stored log lines" in note
+               for note in report["system_limitations"])
+
+
+def test_log_line_limit_is_configurable(llm, retrieval):
+    incident, lines = _long_incident(30)
+    llm.env["IRC_LLM_MAX_LOG_LINES"] = "5"
+    llm.outputs = [GROUNDED_REPORT]
+
+    run(incident)
+
+    assert _sent_log_lines(llm.calls[0]) == lines[-5:]
+
+
+def test_short_incident_is_sent_in_full_without_a_limitation_note(llm, retrieval):
+    llm.outputs = [GROUNDED_REPORT]
+
+    report = run()
+
+    assert _sent_log_lines(llm.calls[0]) == LOGS
+    assert not any("most recent of" in note for note in report["system_limitations"])
+
+
+def test_request_too_large_is_explained(llm, retrieval):
+    # Body shape from the real response; the organization id is omitted.
+    body = {"error": {"code": "rate_limit_exceeded", "type": "tokens",
+                      "message": "Request too large for model on tokens per minute"}}
+    llm.outputs = [groq.APIStatusError(
+        "Error code: 413",
+        response=httpx.Response(413, request=_REQUEST, json=body), body=body,
+    )]
+
+    with pytest.raises(graph_module.LLMUnavailableError, match="too large.*HTTP 413"):
+        run()
+    assert len(llm.calls) == 1
+
+
 def test_authentication_error_is_not_retried(llm, retrieval):
     llm.outputs = [auth_error()]
 

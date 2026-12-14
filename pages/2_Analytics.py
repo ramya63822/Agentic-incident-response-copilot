@@ -7,6 +7,8 @@ Metrics whose inputs are missing are shown as N/A.
 
 from __future__ import annotations
 
+from datetime import date
+
 import altair as alt
 import pandas as pd
 import streamlit as st
@@ -26,6 +28,7 @@ st.caption(
 SERIES_1, SERIES_2 = "#2a78d6", "#eb6834"
 SEVERITY_COLOURS = {"Low": "#9ec5f4", "Medium": "#5598e7",
                     "High": "#256abf", "Critical": "#0d366b"}
+COUNT_AXIS = alt.Axis(tickMinStep=1, format="d")  # incident counts are whole numbers
 
 options = an.filter_options()
 if options["first_date"] is None:
@@ -38,7 +41,7 @@ if options["first_date"] is None:
 # ------------------------------------------------------------------ filters
 
 with st.container(border=True):
-    cols = st.columns([2, 2, 2, 2, 2, 1])
+    cols = st.columns([3.6, 2, 2, 2, 2, 1.1])
     date_range = cols[0].date_input(
         "Detected between (UTC)",
         value=(options["first_date"], options["last_date"]),
@@ -47,13 +50,13 @@ with st.container(border=True):
         key="analytics_dates",
     )
     categories = cols[1].multiselect("Category", options["categories"],
-                                     key="analytics_categories")
+                                     key="analytics_categories", placeholder="All")
     severities = cols[2].multiselect("Severity", options["severities"],
-                                     key="analytics_severities")
+                                     key="analytics_severities", placeholder="All")
     services = cols[3].multiselect("Service", options["services"],
-                                   key="analytics_services")
+                                   key="analytics_services", placeholder="All")
     statuses = cols[4].multiselect("Status", options["statuses"],
-                                   key="analytics_statuses")
+                                   key="analytics_statuses", placeholder="All")
     granularity_label = cols[5].radio("Trend by", ["Auto", "Day", "Week"],
                                       key="analytics_granularity")
 
@@ -114,44 +117,61 @@ if trend.empty:
 else:
     st.caption(f"Per {data['trend']['granularity']} (UTC). Detected = incident records "
                "created; closed = currently-closed incidents by resolution or "
-               "recovery date.")
-    long = trend.melt(id_vars="period", value_vars=["detected", "closed"],
+               "recovery date, which can be later than the selected detection dates.")
+    if data["trend"]["closed_not_plotted"]:
+        st.caption(f"{data['trend']['closed_not_plotted']} closed incident(s) not plotted: "
+                   "closing date missing, unreadable or before the period shown.")
+    # The periods are UTC calendar dates. Both charts use preformatted text on an
+    # ordered axis, not a time scale: a browser would convert dates to the
+    # viewer's time zone (moving them to the previous day west of UTC) and label
+    # short ranges with hours.
+    dates_shown = [date.fromisoformat(period) for period in trend["period"]]
+    trend["label"] = [f"{day.day} {day:%b %Y}" for day in dates_shown]
+    period_axis = alt.X("label:O", title=None, sort=None,
+                        scale=alt.Scale(domain=list(trend["label"])),
+                        axis=alt.Axis(labelAngle=0, labelOverlap="greedy"))
+    period_tooltip = alt.Tooltip(
+        "label:N",
+        title="Week starting" if data["trend"]["granularity"] == "week" else "Date")
+    legend_above = {"orient": "top", "symbolType": "circle"}
+    long = trend.melt(id_vars="label", value_vars=["detected", "closed"],
                       var_name="series", value_name="incidents")
     line = (
         alt.Chart(long)
         .mark_line(point=alt.OverlayMarkDef(size=64), strokeWidth=2)
         .encode(
-            x=alt.X("period:T", title=None),
-            y=alt.Y("incidents:Q", title="Incidents", axis=alt.Axis(tickMinStep=1)),
-            color=alt.Color("series:N", title=None,
+            x=period_axis,
+            y=alt.Y("incidents:Q", title="Incidents", axis=COUNT_AXIS),
+            color=alt.Color("series:N", title=None, legend=alt.Legend(**legend_above),
                             scale=alt.Scale(domain=["detected", "closed"],
                                             range=[SERIES_1, SERIES_2])),
-            tooltip=[alt.Tooltip("period:T", title="Period"),
+            tooltip=[period_tooltip,
                      alt.Tooltip("series:N", title="Series"),
                      alt.Tooltip("incidents:Q", title="Incidents")],
         )
         .properties(height=260)
     )
-    st.altair_chart(line, use_container_width=True)
+    st.altair_chart(line, width="stretch")
 
-    severity_long = trend.melt(id_vars="period", value_vars=list(an.SEVERITIES),
+    severity_long = trend.melt(id_vars="label", value_vars=list(an.SEVERITIES),
                                var_name="severity", value_name="incidents")
     severity_long = severity_long[severity_long["incidents"] > 0]
     if not severity_long.empty:
         stacked = (
             alt.Chart(severity_long)
-            .mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4,
+            # 70% of the space per period, capped so short ranges stay readable.
+            .mark_bar(width=alt.ExprRef("min(64, 0.7 * bandwidth('x'))"),
                       stroke="white", strokeWidth=1)
             .encode(
-                x=alt.X("period:T", title=None),
-                y=alt.Y("incidents:Q", title="Detected incidents",
-                        axis=alt.Axis(tickMinStep=1)),
+                x=period_axis,
+                y=alt.Y("incidents:Q", title="Detected incidents", axis=COUNT_AXIS),
                 color=alt.Color("severity:N", title="Severity",
+                                legend=alt.Legend(**legend_above),
                                 scale=alt.Scale(domain=list(SEVERITY_COLOURS),
                                                 range=list(SEVERITY_COLOURS.values())),
                                 sort=list(SEVERITY_COLOURS)),
                 order=alt.Order("severity_rank:Q"),
-                tooltip=[alt.Tooltip("period:T", title="Period"),
+                tooltip=[period_tooltip,
                          alt.Tooltip("severity:N", title="Severity"),
                          alt.Tooltip("incidents:Q", title="Incidents")],
             )
@@ -160,9 +180,9 @@ else:
             )
             .properties(height=220)
         )
-        st.altair_chart(stacked, use_container_width=True)
+        st.altair_chart(stacked, width="stretch")
     with st.expander("Trend table"):
-        st.dataframe(trend, hide_index=True)
+        st.dataframe(trend.drop(columns="label"), hide_index=True)
 
 
 def bar_chart(rows: list[dict], label: str, value: str, title: str,
@@ -170,11 +190,11 @@ def bar_chart(rows: list[dict], label: str, value: str, title: str,
     """Horizontal bar chart sorted by value, with tooltips."""
     frame = pd.DataFrame(rows)
     encoding = {
-        "x": alt.X(f"{value}:Q", title=title, axis=alt.Axis(tickMinStep=1)),
-        "y": alt.Y(f"{label}:N", title=None, sort="-x"),
+        "x": alt.X(f"{value}:Q", title=title, axis=COUNT_AXIS),
+        "y": alt.Y(f"{label}:N", title=None, sort="-x", axis=alt.Axis(labelLimit=220)),
         "tooltip": [alt.Tooltip(f"{label}:N"), alt.Tooltip(f"{value}:Q", title=title)],
     }
-    mark = {"cornerRadiusTopRight": 4, "cornerRadiusBottomRight": 4}
+    mark = {"cornerRadiusTopRight": 4, "cornerRadiusBottomRight": 4, "size": 22}
     if isinstance(colour, dict):
         encoding["color"] = alt.Color(f"{label}:N", legend=None,
                                       scale=alt.Scale(domain=list(colour),
@@ -183,8 +203,9 @@ def bar_chart(rows: list[dict], label: str, value: str, title: str,
     else:
         chart = alt.Chart(frame).mark_bar(color=colour, **mark)
     st.altair_chart(
-        chart.encode(**encoding).properties(height=max(90, 30 * len(frame))),
-        use_container_width=True,
+        # 36px per bar plus room for the axis and its title.
+        chart.encode(**encoding).properties(height=50 + 36 * len(frame)),
+        width="stretch",
     )
 
 

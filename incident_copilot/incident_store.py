@@ -170,6 +170,36 @@ def _find_correlation_id(
     return row["correlation_id"] if row else None
 
 
+def _closed_covering(
+    connection: sqlite3.Connection, fingerprint: str, last_seen: str
+) -> sqlite3.Row | None:
+    """Return the latest closed incident that already covers this detection.
+
+    The dashboard re-runs detection over a lookback window, so right after
+    an incident is resolved the same log lines are detected again. When the
+    detection holds no error newer than the closed incident's ``last_seen``
+    it is the incident that was just closed, not a recurrence.
+    """
+    detected_until = parse_timestamp(last_seen)
+    if detected_until is None:
+        return None
+    placeholders = ", ".join("?" for _ in CLOSED_STATUSES)
+    row = connection.execute(
+        f"""
+        SELECT * FROM incidents
+        WHERE fingerprint = ? AND status IN ({placeholders})
+        ORDER BY id DESC LIMIT 1
+        """,
+        (fingerprint, *CLOSED_STATUSES),
+    ).fetchone()
+    if row is None:
+        return None
+    closed_until = parse_timestamp(row["last_seen"])
+    if closed_until is None or detected_until > closed_until:
+        return None
+    return row
+
+
 # --------------------------------------------------------------------------
 # Detection persistence
 # --------------------------------------------------------------------------
@@ -185,6 +215,10 @@ def record_incident(
     Accepts detections from both the original single-signal detector and the
     multi-signal detector (which adds ``signals`` and
     ``technical_classification``).
+
+    A detection with no error newer than the latest closed incident of the
+    same fingerprint returns that closed incident unchanged (nothing is
+    written); only newer errors open a recurrence.
     """
     now = utc_now()
     service = incident["service"]
@@ -245,6 +279,12 @@ def record_incident(
                     connection, incident_id, "severity_escalated", SYSTEM_ACTOR,
                     f"Severity escalated from {existing['severity']} to {severity}.",
                 )
+        elif (
+            closed := _closed_covering(
+                connection, fingerprint, incident["last_seen"]
+            )
+        ) is not None:
+            return _row_to_incident(closed)
         else:
             correlation_id = _find_correlation_id(
                 connection, service, incident["first_seen"],

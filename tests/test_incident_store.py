@@ -159,6 +159,38 @@ def test_resolved_incident_recurrence_creates_new_incident(isolated_db):
     assert recurrence["correlation_id"] == first["correlation_id"]
 
 
+@pytest.mark.parametrize("close", ["resolve", "recover"])
+def test_redetecting_closed_errors_does_not_reopen_a_duplicate(isolated_db, close):
+    # The dashboard re-runs detection over its lookback window, so the
+    # errors of an incident closed a moment ago are detected again.
+    first = store.record_incident(detection())
+    if close == "resolve":
+        store.resolve_incident(first["id"], "alice", "done")
+    else:
+        store.recover_stale_incidents(recovery_after_seconds=1)
+    events_before = store.list_incident_events(first["id"])
+
+    again = store.record_incident(detection())
+
+    assert again["id"] == first["id"]
+    assert again["status"] in store.CLOSED_STATUSES
+    assert len(store.list_incidents()) == 1
+    assert store.list_incident_events(first["id"]) == events_before
+
+
+def test_errors_after_closure_still_open_a_recurrence(isolated_db):
+    first = store.record_incident(detection())
+    store.resolve_incident(first["id"], "alice", "done")
+
+    recurrence = store.record_incident(detection(
+        evidence=["2026-10-27T10:00:31Z ERROR payment-api database timeout"],
+        last_seen="2026-10-27T10:00:31+00:00",
+    ))
+
+    assert recurrence["id"] != first["id"]
+    assert recurrence["status"] == "Active"
+
+
 def test_auto_recovery_skips_acknowledged_incidents(isolated_db):
     stale = store.record_incident(detection())
     owned = store.record_incident(detection(category="timeout"))

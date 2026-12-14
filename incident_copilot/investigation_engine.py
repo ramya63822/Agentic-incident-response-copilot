@@ -30,9 +30,11 @@ def investigate_incident(incident: dict, allow_fallback: bool = False) -> dict:
     Without ``allow_fallback`` the original behaviour (raise) is kept.
     """
 
+    current_logs, omitted = graph_module.limit_log_lines(_current_logs(incident))
     initial_state = {
         "incident": incident,
-        "current_logs": _current_logs(incident),
+        "current_logs": current_logs,
+        "omitted_log_lines": omitted,
     }
 
     try:

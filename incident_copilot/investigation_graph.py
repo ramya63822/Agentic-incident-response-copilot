@@ -112,6 +112,11 @@ Use empty arrays when no findings are available.
 DEFAULT_LLM_MAX_ATTEMPTS = 2
 DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 DEFAULT_LLM_RETRY_BACKOFF_SECONDS = 1.0
+# Incidents keep merging evidence (up to IRC_MAX_EVIDENCE_LINES, default 50).
+# Sending all of it can exceed the model's request limit: during testing, a
+# 50-line incident was rejected by Groq's on_demand tier for
+# openai/gpt-oss-20b (8000 tokens per minute) with HTTP 413.
+DEFAULT_LLM_MAX_LOG_LINES = 20
 RETRIEVAL_TOP_K = 3
 
 # Transient transport errors worth retrying.
@@ -142,6 +147,7 @@ class LLMResponseError(InvestigationError):
 class InvestigationState(TypedDict, total=False):
     incident: dict
     current_logs: list[str]
+    omitted_log_lines: int
     failure_injection_detected: bool
     classification: dict
     technical_classification: dict
@@ -165,6 +171,33 @@ def _env_number(name: str, default: float, minimum: float, cast=float):
     if value < minimum:
         raise ValueError(f"{name} must be at least {minimum}")
     return value
+
+
+def limit_log_lines(lines: list[str]) -> tuple[list[str], int]:
+    """Keep the most recent ``IRC_LLM_MAX_LOG_LINES`` lines.
+
+    Stored evidence is in time order, so the tail is the newest. Returns
+    ``(kept, omitted_count)``; the omission is reported as a system
+    limitation rather than hidden.
+    """
+    limit = int(_env_number(
+        "IRC_LLM_MAX_LOG_LINES", DEFAULT_LLM_MAX_LOG_LINES, 1, int
+    ))
+    if len(lines) <= limit:
+        return list(lines), 0
+    return list(lines[-limit:]), len(lines) - limit
+
+
+def _describe_api_error(exc: Exception) -> str:
+    """Engineer-facing message for a non-retryable Groq API error."""
+    status = getattr(exc, "status_code", None)
+    if status == 413:
+        return (
+            "Groq rejected the request as too large for the model's token "
+            "limit (HTTP 413). Lower IRC_LLM_MAX_LOG_LINES."
+        )
+    detail = f", HTTP {status}" if status else ""
+    return f"Groq request failed ({type(exc).__name__}{detail})."
 
 
 def _empty_retrieval(query: str = "") -> dict:
@@ -273,6 +306,14 @@ def _context_items(catalog: list[dict], kind: str) -> list[dict]:
     ]
 
 
+def _is_json_validation_failure(exc: Exception) -> bool:
+    """True for Groq's 400 ``json_validate_failed`` (model output not JSON)."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        body = body["error"]
+    return isinstance(body, dict) and body.get("code") == "json_validate_failed"
+
+
 def _request_report(client, model: str, investigation_input: dict) -> tuple[dict, object, int]:
     """Call Groq with retries; return (report, response, attempts)."""
     max_attempts = int(_env_number(
@@ -319,10 +360,16 @@ def _request_report(client, model: str, investigation_input: dict) -> tuple[dict
             raise LLMUnavailableError(
                 "Groq rejected the API key. Check GROQ_API_KEY."
             ) from exc
+        except groq.BadRequestError as exc:
+            # In JSON mode Groq validates the model's output server-side and
+            # answers 400 json_validate_failed when it is not valid JSON.
+            # That is a malformed response, retried like local invalid JSON.
+            if not _is_json_validation_failure(exc):
+                raise LLMUnavailableError(_describe_api_error(exc)) from exc
+            last_error = LLMResponseError("Groq returned invalid JSON.")
+            continue
         except groq.APIError as exc:
-            raise LLMUnavailableError(
-                f"Groq request failed ({type(exc).__name__})."
-            ) from exc
+            raise LLMUnavailableError(_describe_api_error(exc)) from exc
 
         response_text = response.choices[0].message.content
 
@@ -438,6 +485,12 @@ def _system_limitations(
     notes: list[str] = []
     if not state.get("current_logs"):
         notes.append("No current log evidence was available; findings cannot be grounded.")
+    if state.get("omitted_log_lines"):
+        kept = len(state.get("current_logs") or [])
+        notes.append(
+            f"Only the {kept} most recent of {kept + state['omitted_log_lines']} "
+            "stored log lines were analysed (IRC_LLM_MAX_LOG_LINES)."
+        )
     if state.get("retrieval_error"):
         notes.append(
             "Knowledge retrieval failed "

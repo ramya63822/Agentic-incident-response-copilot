@@ -15,6 +15,7 @@ from incident_copilot.monitor import (
 from incident_copilot.incident_store import (
     ALL_STATUSES,
     ALLOWED_TRANSITIONS,
+    CLOSED_STATUSES,
     STATUS_RESOLVED,
     add_incident_note,
     assign_incident,
@@ -126,6 +127,17 @@ if log_text.strip():
             ),
         )
 
+    if monitor_result and saved_incident["status"] in CLOSED_STATUSES:
+
+        # Same errors an engineer has already closed; nothing new recorded.
+        st.info(
+            f"No new errors since incident #{saved_incident['id']} was "
+            f"closed ({saved_incident['status']}); the recent log window "
+            "only contains errors already recorded there."
+        )
+
+    elif monitor_result:
+
         st.error("Incident detected!")
 
         col1, col2, col3 = st.columns(3)
@@ -222,9 +234,10 @@ else:
 st.divider()
 st.subheader("2. Incident History")
 
+recent_incidents = list_incidents(limit=50)
 incidents = [
     incident
-    for incident in list_incidents(limit=50)
+    for incident in recent_incidents
     if incident["status"] in status_filter
 ]
 
@@ -544,6 +557,13 @@ if incidents:
                 report,
             )
 
+
+elif recent_incidents:
+
+    st.info(
+        "No saved incidents match the selected statuses. "
+        "Adjust **Show incident statuses** in the sidebar."
+    )
 
 else:
 
