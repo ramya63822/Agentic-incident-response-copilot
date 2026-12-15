@@ -20,6 +20,17 @@ python-dotenv==1.2.4
 chromadb==1.5.9
 sentence-transformers==6.3.0
 
+# PyTorch (needed by sentence-transformers). On Linux x86_64 the PyPI wheel
+# pulls in several GB of CUDA libraries this app never uses, so Linux gets the
+# CPU-only build from download.pytorch.org as a direct wheel URL. Direct URLs
+# work with both pip and uv (Streamlit Community Cloud tries uv, then pip) and,
+# unlike --extra-index-url, cannot make other packages resolve from that index.
+# Windows/macOS PyPI wheels are already CPU-only. Only Python 3.11 and 3.12
+# are covered here; keep all three lines on the same version.
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp311-cp311-manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.11"
+torch @ https://download.pytorch.org/whl/cpu/torch-2.15.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl ; sys_platform == "linux" and platform_machine == "x86_64" and python_version == "3.12"
+torch==2.15.0 ; sys_platform != "linux" or platform_machine != "x86_64" or (python_version != "3.11" and python_version != "3.12")
+
 # Tests
 pytest==9.1.1
 httpx==0.28.1

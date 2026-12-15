@@ -1,0 +1,26 @@
+# Secrets and local environments
+.env
+.env.*
+.venv/
+venv/
+
+# Local runtime data (the container creates its own)
+data/incidents.db
+data/incidents.db-*
+data/chroma_db/
+data/logs/*
+# Bundled sample used by the manual-intake page (sample_data.py)
+!data/logs/sample_payment.log
+data/evaluation/results/
+
+# Tooling
+.git/
+.vscode/
+.idea/
+.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*.log
+
+# Streamlit secrets
+.streamlit/secrets.toml
