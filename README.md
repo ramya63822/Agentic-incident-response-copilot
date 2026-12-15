@@ -43,10 +43,11 @@ An AI-assisted incident investigation prototype for a simulated payment service.
                             |
                             v
                  FastAPI payment service
-                /payments  /demo/failure  /health
+      /payments  /health   (token: /demo/failure, /logs)
                             |
                             v
                     Application logs
+          (local file, or GET /logs over HTTP)
                             |
                             v
                Rule-based log monitor
@@ -114,14 +115,17 @@ incident-response-copilot-starter/
 ├── app.py                         # Streamlit main page: monitoring, incidents, investigation
 ├── report_view.py                 # Dashboard rendering of classifications and reports
 ├── remediation_view.py            # Dashboard remediation panel (approve/execute/verify)
-├── payment_api.py                 # Simulated payment-service API
+├── operator_auth_view.py          # Private-dashboard gate, viewer/operator sign-in, secrets bridge
+├── payment_api.py                 # Simulated payment-service API (token-protected /logs, /demo/failure)
 ├── traffic_simulator.py           # Generates normal and failure traffic
 ├── rebuild_knowledge_base.py      # Rebuilds the local ChromaDB knowledge base
 ├── run_evaluation.py              # Runs the evaluation and exports JSON/CSV
 ├── pages/
 │   ├── 1_Evaluation.py            # Evaluation dashboard page
 │   └── 2_Analytics.py             # Incident analytics dashboard page (filters, charts, metrics)
-├── requirements.txt               # Direct dependencies, pinned to tested versions
+├── requirements.txt               # Direct dependencies, pinned to tested versions (CPU-only torch on Linux)
+├── Dockerfile                     # One image for the dashboard and the payment API
+├── .dockerignore                  # Keeps .env, local data and the venv out of the image
 ├── CLAUDE.md                      # Architecture and conventions for AI coding assistants
 ├── incident_copilot/
 │   ├── incident_detector.py       # Repeated-error detection rules
@@ -146,7 +150,9 @@ incident-response-copilot-starter/
 │   ├── document_processor.py      # Knowledge chunking, front matter and section metadata
 │   ├── log_parser.py              # Keyword log triage for manual intake
 │   ├── sample_data.py             # Loads the bundled sample log
-│   ├── monitor.py                 # Reads logs and invokes detection
+│   ├── monitor.py                 # Reads logs (file or authenticated HTTP) and invokes detection
+│   ├── security.py                # API token, viewer/operator passwords, URL-safety helpers
+│   ├── log_files.py               # Log location, bounded rotation, rotation-aware tailing
 │   ├── schemas.py                 # Typed incident data model
 │   └── config.py                  # Detection, remediation and model settings
 ├── data/
@@ -164,11 +170,13 @@ Paths marked as generated are created locally and are not in Git. The source mod
 ## Requirements
 
 - Python 3.11 recommended
-- Windows (developed and tested on Windows 11; macOS and Linux have not been tested)
+- Windows (developed and tested on Windows 11). On Linux, the dashboard has been started from the Docker image (Python 3.11, CPU-only PyTorch); the payment API has not yet been tested in a container, and the test suite has only been run on Windows. macOS has not been tested
 - A Groq API key for live LLM investigations
 - Internet access for the first download of the embedding model and for Groq API requests
 
-`requirements.txt` lists only the packages the project uses directly, pinned to the versions the test suite was last run with: LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Pydantic, Uvicorn, Streamlit, Altair, pandas, `python-dotenv`, and Pytest and HTTPX for the tests. Their own dependencies, including PyTorch, are installed automatically and are not pinned.
+`requirements.txt` lists only the packages the project uses directly, pinned to the versions the test suite was last run with: LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Pydantic, Uvicorn, Streamlit, Altair, pandas, `python-dotenv`, and Pytest and HTTPX for the tests. Their own dependencies are installed automatically and are not pinned, with one exception.
+
+That exception is PyTorch: on Linux x86_64 (Python 3.11/3.12) it installs the CPU-only build directly from `download.pytorch.org`, which avoids several GB of unused CUDA libraries; elsewhere it installs `torch==2.15.0` from PyPI. See [Dependencies and CPU-only PyTorch](#dependencies-and-cpu-only-pytorch).
 
 ## Setup on Windows PowerShell
 
@@ -232,7 +240,9 @@ Settings are read from environment variables (or `.env`). The detection defaults
 
 ### Build or refresh the knowledge base
 
-Run this once after installation, because the vector index is generated locally and is not in Git. Run it again after adding or changing runbooks or historical-incident documents:
+The vector index is generated locally and is not in Git. When the ChromaDB collection is empty, the dashboard indexes the knowledge files automatically on its first start (and a search on an empty collection does the same), so a fresh checkout or container works without a manual step. Set `IRC_AUTO_INIT_KNOWLEDGE_BASE=false` to turn this off. Indexing uses stable chunk ids and upserts, so concurrent or repeated initialisation does not create duplicates.
+
+Automatic initialisation never touches a collection that already has data. Run the rebuild yourself after adding or changing runbooks or historical-incident documents:
 
 ```powershell
 python rebuild_knowledge_base.py
@@ -288,7 +298,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **383 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), and headless Streamlit smoke tests including report rendering and the approve/execute/verify flow. Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
+The latest recorded full-suite run completed with **500 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), headless Streamlit smoke tests including report rendering and the approve/execute/verify flow, and deployment hardening (API-token checks on `/logs` and `/demo/failure`, bounded log tailing, HTTP log retrieval over a real local uvicorn server including redirect and token-leak checks, knowledge-base auto-initialisation against a temporary ChromaDB store, operator sign-in gating every dashboard control, private-dashboard and viewer access on every page, Streamlit-secrets handling, and log rotation including reading across rotated files and failed rotations on Windows). Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
 
 ## Evaluation
 
@@ -473,6 +483,168 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 
 5. Click **Verify recovery** again. Once a full window contains no errors, the result is *recovered*.
 
+## Deployment
+
+This section describes how to host the prototype. Nothing in the repository deploys automatically, and the system stays a simulation: remediation only changes simulated component state.
+
+### Services
+
+The project runs as two services built from the same image:
+
+| Service | Start command | Port | Purpose |
+|---|---|---|---|
+| Dashboard | image default (`python -m streamlit run app.py --server.port=${PORT:-8501} --server.address=0.0.0.0 --server.headless=true`) | `$PORT` or 8501 | Monitoring, incidents, investigation, remediation, evaluation and analytics pages |
+| Payment API | `sh -c 'exec python -m uvicorn payment_api:app --host 0.0.0.0 --port ${PORT:-8000}'` | `$PORT` or 8000 | Simulated payment service that writes the log |
+
+The two services do not share a file system, so the dashboard reads the API's log through the authenticated `GET /logs` endpoint. Set `IRC_PAYMENT_LOG_URL` on the dashboard and the same `IRC_API_TOKEN` on both services. Without `IRC_PAYMENT_LOG_URL`, the dashboard reads the local log file as in local development.
+
+Traffic still has to be generated, for example from your own machine:
+
+```powershell
+$env:IRC_PAYMENT_API_URL = "https://<payment-api-host>/payments"
+$env:IRC_API_TOKEN = "<the API token>"    # needed with IRC_PAYMENTS_REQUIRE_TOKEN=true
+python traffic_simulator.py --scenario db_timeout
+```
+
+The simulator sends the token only over HTTPS or to a loopback address.
+
+### Dependencies and CPU-only PyTorch
+
+`requirements.txt` is the only dependency file, for local development, Docker and Streamlit Community Cloud alike. On Linux x86_64 with Python 3.11 or 3.12 it installs the CPU-only PyTorch wheel (`torch 2.15.0+cpu`) from `download.pytorch.org` as a direct URL. On other platforms it installs `torch==2.15.0` from PyPI, whose Windows and macOS wheels are already CPU-only. Direct URLs work with both pip and uv and, unlike `--extra-index-url`, cannot make other packages resolve from the PyTorch index. Keep the three `torch` lines on the same version when upgrading.
+
+### Docker
+
+```bash
+docker build -t incident-copilot .
+```
+
+The image:
+
+- uses Python 3.11 and installs `requirements.txt`, which gives CPU-only PyTorch with no NVIDIA, CUDA or Triton packages;
+- downloads the `all-MiniLM-L6-v2` embedding model at build time, then sets `HF_HUB_OFFLINE=1`;
+- runs as user id 10001;
+- sets `IRC_DASHBOARD_ACCESS=private` and `IRC_REQUIRE_OPERATOR_AUTH=true`, so the dashboard shows nothing and allows nothing until passwords are configured;
+- keeps all runtime state under `/data`.
+
+`.dockerignore` keeps `.env`, `.streamlit/secrets.toml`, the virtual environment and local data out of the image. The knowledge base is indexed on the dashboard's first page load.
+
+Example: run both services locally on one Docker network with a persistent volume. Pass secrets by name so they don't appear on the command line:
+
+```bash
+export IRC_API_TOKEN=...  IRC_OPERATOR_PASSWORD=...  IRC_VIEWER_PASSWORD=...  GROQ_API_KEY=...
+docker network create irc
+docker volume create irc-api-data
+docker volume create irc-dashboard-data
+
+docker run -d --name payment-api --network irc -p 8000:8000 \
+  -v irc-api-data:/data -e IRC_API_TOKEN -e IRC_PAYMENTS_REQUIRE_TOKEN=true \
+  incident-copilot sh -c 'exec python -m uvicorn payment_api:app --host 0.0.0.0 --port 8000'
+
+docker run -d --name dashboard --network irc -p 8501:8501 \
+  -v irc-dashboard-data:/data \
+  -e IRC_API_TOKEN -e IRC_OPERATOR_PASSWORD -e IRC_VIEWER_PASSWORD -e GROQ_API_KEY \
+  -e IRC_PAYMENT_LOG_URL=http://payment-api:8000/logs -e IRC_ALLOW_INSECURE_LOG_URL=true \
+  incident-copilot
+```
+
+`IRC_ALLOW_INSECURE_LOG_URL=true` is only acceptable here because the traffic stays on a private Docker network. Over the internet, use an `https://` URL.
+
+### Environment variables
+
+Secrets go in the platform's secret store, never in the image or in Git.
+
+| Variable | Service | Required | Meaning |
+|---|---|---|---|
+| `IRC_API_TOKEN` | both | yes | Shared token, at least 16 characters (e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`). The API requires it on `GET /logs` and `POST /demo/failure`, sent as `Authorization: Bearer <token>` or `X-API-Key: <token>`. Without it those endpoints return 503 |
+| `IRC_PAYMENTS_REQUIRE_TOKEN` | API | recommended | `true` also requires the token on `POST /payments`, so anonymous requests cannot write logs or raise incidents. Default `false` |
+| `IRC_LOGS_MAX_LINES` | API | no | Largest `lines=` accepted by `GET /logs`. Default 5000; a request without `lines=` returns 1000 |
+| `IRC_LOGS_MAX_BYTES` | API | no | Most bytes read from the end of the logs per request. Default 2 MiB; older lines are cut and `X-Log-Truncated: true` is set |
+| `IRC_LOG_DIR` | API, dashboard (local-file mode) | no | Directory of `payment_api.log`. Default `data/logs`; `/data/logs` in the image |
+| `IRC_LOG_ROTATE_BYTES` | API | no | Rotate the log at this size. Default 5 MiB; `0` disables rotation |
+| `IRC_LOG_BACKUP_COUNT` | API | no | Rotated files kept (`payment_api.log.1` … `.N`). Default 3 |
+| `IRC_SIMULATED_LATENCY_SECONDS` | API | no | Delay of the `latency_spike` scenario. Default 1.5 |
+| `IRC_PAYMENT_LOG_URL` | dashboard | yes, when the API runs separately | Full URL of the API's log endpoint, e.g. `https://<payment-api-host>/logs`, optionally with `?lines=2000`. Must not contain credentials |
+| `IRC_ALLOW_INSECURE_LOG_URL` | dashboard | no | `true` allows plain `http://` to a non-loopback host. For a private network between services only. Default `false` |
+| `IRC_PAYMENT_LOG_TIMEOUT_SECONDS` | dashboard | no | Timeout for each log request. Default 5 |
+| `IRC_PAYMENT_LOG_MAX_BYTES` | dashboard | no | Largest log response accepted. Default 4 MiB |
+| `IRC_MONITOR_MAX_LOG_LINES` / `IRC_MONITOR_MAX_LOG_BYTES` | dashboard (local-file mode) | no | Most recent lines/bytes read from the local log and its rotated files. Defaults 20000 / 8 MiB |
+| `IRC_DASHBOARD_ACCESS` | dashboard | yes | `private`: every page (main, Evaluation, Analytics) needs a viewer or operator sign-in. `public`: anyone can view read-only. Unset means `public`, for local development; any other value counts as `private`. The image sets `private` |
+| `IRC_VIEWER_PASSWORD` | dashboard | optional | Read-only sign-in, at least 12 characters, for reviewers of a private dashboard |
+| `IRC_OPERATOR_PASSWORD` | dashboard | yes | Sign-in, at least 12 characters, required to change incidents, run AI investigations, approve, execute or verify simulated remediation, and run the evaluation. Also grants viewing. Changing a password signs out the sessions that used it |
+| `IRC_REQUIRE_OPERATOR_AUTH` | dashboard | set by the image | `true` disables all controls when no valid operator password is configured (fail closed) |
+| `GROQ_API_KEY` | dashboard | for AI investigations | Without it, investigations show the deterministic fallback report |
+| `GROQ_MODEL` | dashboard | no | Default `openai/gpt-oss-20b` |
+| `IRC_AUTO_INIT_KNOWLEDGE_BASE` | dashboard | no | Index the knowledge files when the vector store is empty. Default `true` |
+| `IRC_DB_PATH` | dashboard | no | SQLite file. Default `data/incidents.db`; `/data/incidents.db` in the image |
+| `IRC_CHROMA_DIR` | dashboard | no | ChromaDB directory. Default `data/chroma_db`; `/data/chroma_db` in the image |
+| `IRC_EVALUATION_RESULTS_DIR` | dashboard | no | Evaluation output. `/data/evaluation-results` in the image |
+| `PORT` | both | set by most platforms | Listening port |
+
+All other `IRC_*` settings in [Detection, LLM and remediation settings](#detection-llm-and-remediation-settings-optional) work unchanged.
+
+### Access control and a private demo
+
+Who can see and do what:
+
+| Visitor | `IRC_DASHBOARD_ACCESS=public` | `IRC_DASHBOARD_ACCESS=private` |
+|---|---|---|
+| Anonymous | Sees incidents, evidence, remediation history, analytics and evaluation results. No controls | Sees only a sign-in form. Monitoring doesn't run for anonymous visits |
+| Viewer password | — | Reads everything; no controls |
+| Operator password | Reads everything; uses all controls | Reads everything; uses all controls |
+
+AI investigation reports are kept per browser session and are never shared between visitors. The payment API's sensitive endpoints need `IRC_API_TOKEN` in every mode.
+
+Recommended private-demo configuration:
+
+1. Set `IRC_DASHBOARD_ACCESS=private`, a long random `IRC_OPERATOR_PASSWORD` that you keep to yourself, and optionally an `IRC_VIEWER_PASSWORD` to share with reviewers.
+2. On the API, set `IRC_API_TOKEN` and `IRC_PAYMENTS_REQUIRE_TOKEN=true`. Serve both services over HTTPS.
+3. Use a Groq key with a low spend limit. Only operators can trigger LLM calls.
+4. Where the platform offers it, also restrict access at the platform level. On Streamlit Community Cloud, a private app with a viewer allow-list adds Google or email sign-in in front of the app's own sign-in.
+5. Share only the viewer password. Rotate either password by changing the variable and restarting; affected sessions are signed out.
+
+These are shared passwords, not user accounts: the engineer name in the timeline is still typed in, and the attempt limit (5 failures, then a 60-second wait) applies per browser session only.
+
+### Data persistence
+
+Runtime state and what a restart or redeploy without persistent storage loses:
+
+| Data | Path (local / image) | Lost without a volume? | Impact |
+|---|---|---|---|
+| Incidents, timelines, notes, assignments, remediation records and verifications, simulated component state | `data/incidents.db` / `/data/incidents.db` (`IRC_DB_PATH`) | **Yes** | Incident history, analytics and audit trail start empty |
+| Payment log and its rotated files | `data/logs/` / `/data/logs` (`IRC_LOG_DIR`) | **Yes** (API service) | Detection only needs the recent window, so the practical loss is the log history |
+| Knowledge-base index | `data/chroma_db/` / `/data/chroma_db` (`IRC_CHROMA_DIR`) | Yes, but rebuilt | Re-indexed automatically on the next first page load (a few seconds) |
+| Evaluation results | `data/evaluation/results/` / `/data/evaluation-results` | **Yes** | Run the evaluation again |
+| Investigation reports | browser session | Always | Lost on reload, as locally |
+| Runbooks, historical incidents, evaluation datasets, embedding model | inside the image | No | Part of the code |
+
+To keep state:
+
+- mount one persistent volume at **`/data`** on each service, writable by user id 10001;
+- do **not** mount over `/app/data`, which would hide the bundled runbooks, historical incidents and evaluation datasets;
+- run one dashboard instance only: SQLite does not support writers on several machines, and nothing migrates or merges databases between volumes;
+- note that existing local data (`data/incidents.db`) is not copied into the image or a volume, so a deployment starts with an empty database.
+
+Log retention is bounded: the API rotates `payment_api.log` at `IRC_LOG_ROTATE_BYTES` (5 MiB) and keeps `IRC_LOG_BACKUP_COUNT` (3) older files, about 20 MiB in total. `GET /logs` and the dashboard's local-file reader continue into the rotated files, so detection right after a rotation still sees the whole recent window. On Windows, a rotation that fails because another process has the file open is retried on a later write, and no record is lost.
+
+### Hosting configuration
+
+- **Health checks:** API `GET /health`; dashboard `GET /_stcore/health`.
+- **HTTPS:** terminate TLS at the platform. The dashboard sends the API token only over `https://`, to loopback, or with `IRC_ALLOW_INSECURE_LOG_URL=true`, and it doesn't follow redirects, so `IRC_PAYMENT_LOG_URL` must be the final URL.
+- **WebSockets:** Streamlit needs WebSocket support. Run exactly **one** dashboard instance (see Data persistence).
+- **Resources:** the image is about 3.3 GB, and a running dashboard container used about 490 MiB of memory in one local reading (not a load test). Container memory for the payment API has not been measured.
+- **Monitoring cadence:** detection runs only when a signed-in user loads or refreshes the main page. Nothing watches the logs in the background.
+
+### Streamlit Community Cloud
+
+Community Cloud runs only the Streamlit dashboard, so the payment API must be hosted elsewhere and reached through `IRC_PAYMENT_LOG_URL` over HTTPS. Per the [Community Cloud docs](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/app-dependencies):
+
+- **Dependencies:** it installs the first dependency file it finds, in the entrypoint's directory and then the repository root, in the order `uv.lock`, `Pipfile`, `environment.yml`, `requirements.txt`, `pyproject.toml`. It tries `requirements.txt` with uv first and falls back to pip. A file with any other name is not used, which is why the CPU-only torch pin lives in `requirements.txt`. Don't add a `pyproject.toml` or `uv.lock` to the repository root without moving the pin there.
+- **Python version:** the default is 3.12. Choose **3.11** (the tested version) under *Advanced settings* when deploying. The version cannot be changed later without deleting and redeploying the app. Both 3.11 and 3.12 get the CPU-only wheel; other versions would fall back to the PyPI torch build with CUDA.
+- **Secrets:** paste them into the *Secrets* field as root-level TOML keys (`IRC_OPERATOR_PASSWORD = "..."`). Every page copies root-level secrets into environment variables that are not already set, because the code reads `os.getenv`. Never commit `.streamlit/secrets.toml`; it is git- and docker-ignored.
+- **Storage:** the docs don't promise a persistent file system, so treat the database as lost on every reboot or redeploy. Apps also sleep after 12 hours without traffic.
+- **Resources:** documented limits (as of February 2024) are 690 MB–2.7 GB of memory and up to 2 CPUs.
+- **Visibility:** an app from a public repository is public. Keep `IRC_DASHBOARD_ACCESS=private`, or deploy from a private repository and use the viewer allow-list. Only one private app is allowed per workspace.
+
 ## Current limitations and scope
 
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
@@ -487,7 +659,8 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 - For unknown-category incidents, retrieval drops historical incidents but its ranking of runbooks is not improved. Embedding similarity alone does not reliably separate relevant from irrelevant documents in this knowledge base.
 - Remediation is simulated end to end. Actions update simulated component state in SQLite; they do not restart the FastAPI process, change configuration or contact any infrastructure, and nothing runs without an engineer's approval. The action catalog, risk levels and category mapping are hand-written for this prototype and have not been validated against real incidents.
 - Recovery verification relies on the payment-API log file and a simulated health flag. A "recovered" result means the logs in the observation window met the configured thresholds. It does not prove the action caused the recovery: stopping the failure injection has the same effect.
-- Engineer identity is the free-text name typed in the sidebar; there is no authentication or role-based authorisation for approvals.
+- Access control uses two shared passwords (viewer and operator), not individual accounts or roles. The engineer name recorded in the timeline is still free text typed by whoever signed in, and the sign-in attempt limit is per browser session, so it slows guessing but does not stop an automated attacker. Use long random passwords and, for anything beyond a demo, platform-level authentication.
+- With `IRC_DASHBOARD_ACCESS=public` (the default outside Docker), anyone who can reach the dashboard can read incidents, evidence and remediation history.
 - Investigation reports are kept only in the Streamlit session and are not persisted.
 - Analytics are only as complete as the stored records:
   - Mitigation time isn't reported; MTTD/MTTR reflect the simulated environment and the dashboard's polling, not real service-level performance.
@@ -504,6 +677,8 @@ Every step is stored in `remediation_actions` / `remediation_verifications` (sch
 ## Security notes
 
 - Store API credentials in `.env` or your deployment platform's secret manager.
+- `IRC_API_TOKEN`, `IRC_OPERATOR_PASSWORD` and `GROQ_API_KEY` are only read from the environment. They are never written to logs, the database, error messages or the page; the token is only accepted in headers (never in the URL, so it cannot appear in access logs), and the dashboard refuses to send it over plain HTTP to a non-loopback host or to follow redirects.
+- Protected endpoints fail closed: without a configured token, `GET /logs` and `POST /demo/failure` return 503.
 - Do not commit `.env`, local databases, vector-store data, or private logs.
 - Use synthetic or sanitized logs when sharing project examples.
 - Keep any remediation actions under explicit engineer control. Remediation here is limited to an allowlist of simulated handlers; never wire LLM output to command execution or real infrastructure.

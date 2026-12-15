@@ -84,6 +84,17 @@ When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grou
    - **Missing data.** Undefined metrics return `None` (shown as N/A), never 0.
    - **Page.** `pages/2_Analytics.py` is read-only and draws Altair charts. Severity uses one-hue sequential blues; other charts are single-colour.
 
+8. **Deployment and access control** (README "Deployment"):
+   - `incident_copilot/security.py` holds the shared helpers. `payment_api` protects `GET /logs` (bounded tail: `lines` ≤ `IRC_LOGS_MAX_LINES`, ≤ `IRC_LOGS_MAX_BYTES`) and `POST /demo/failure` with `IRC_API_TOKEN` (header only; 503 when unset = fail closed); `POST /payments` only with `IRC_PAYMENTS_REQUIRE_TOKEN=true`.
+   - `monitor.load_payment_api_logs` reads `IRC_PAYMENT_LOG_URL` over HTTP when set (bearer token, no redirects, HTTPS or loopback unless `IRC_ALLOW_INSECURE_LOG_URL`), else the local file. Remote failures raise `LogSourceError`; `app.py` then pauses detection **and** stale-incident recovery. Never return "" for a remote failure.
+   - `vector_store.ensure_knowledge_base` indexes only an empty collection; `index_documents` upserts stable ids.
+   - `operator_auth_view.render_operator_sign_in` gates every state-changing dashboard control (incident actions, AI investigation, remediation, evaluation runs) via `IRC_OPERATOR_PASSWORD` / `IRC_REQUIRE_OPERATOR_AUTH`. New controls must be gated the same way. Never put secrets in messages, logs or the DB.
+   - `IRC_DASHBOARD_ACCESS=private` makes every page call `require_dashboard_access()` (after `st.set_page_config`) and stop until a viewer (`IRC_VIEWER_PASSWORD`, read-only) or operator signs in. New pages must call it. Every page calls `apply_streamlit_secrets()` **before** importing `incident_copilot` modules (db, vector_store and monitor read paths at import time).
+   - Runtime paths: `IRC_DB_PATH`, `IRC_CHROMA_DIR`, `IRC_LOG_DIR`, `IRC_EVALUATION_RESULTS_DIR` (the image puts all under `/data`; never mount over `/app/data`, which holds runbooks and datasets).
+   - `incident_copilot/log_files.py`: `SafeRotatingFileHandler` (bounded retention, never drops a record when a Windows rename fails) and `tail_lines`, which reads into `payment_api.log.1`, `.2`… Every log reader must use it so detection sees lines rotated out of the current file.
+   - `requirements.txt` pins torch three times (CPU wheel URLs for Linux x86_64 py3.11/3.12, PyPI elsewhere); keep the versions in step. It is also Streamlit Community Cloud's dependency file.
+   - `tests/conftest.py` clears these variables for every test (autouse); set them with `monkeypatch.setenv` in tests.
+
 ## Testing conventions
 
 `tests/test_payment_api.py` swaps the API logger's handlers so tests never write to `data/logs`. `tests/test_app_smoke.py` runs `app.py` with Streamlit's `AppTest` against an isolated DB and log file.
