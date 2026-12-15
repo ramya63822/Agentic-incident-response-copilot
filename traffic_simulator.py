@@ -23,6 +23,12 @@ from datetime import datetime
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from dotenv import load_dotenv
+
+from incident_copilot.security import get_api_token, token_may_be_sent_to
+
+load_dotenv()
+
 API_URL = os.getenv("IRC_PAYMENT_API_URL", "http://127.0.0.1:8000/payments")
 INTERVAL_SECONDS = 2
 
@@ -65,13 +71,23 @@ def build_payload(request_number: int, scenario: str = "simulated_failure") -> d
     return payload
 
 
+def build_headers(url: str = API_URL) -> dict:
+    """Request headers; adds the API token (needed when the API sets
+    ``IRC_PAYMENTS_REQUIRE_TOKEN``) only over HTTPS or to loopback."""
+    headers = {"Content-Type": "application/json"}
+    token = get_api_token()
+    if token and token_may_be_sent_to(url):
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def send_payment(request_number: int, scenario: str = "simulated_failure") -> None:
     payload = build_payload(request_number, scenario)
 
     request = Request(
         API_URL,
         data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=build_headers(),
         method="POST",
     )
 

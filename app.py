@@ -2,14 +2,21 @@
 import streamlit as st
 from datetime import datetime
 
+# Before any incident_copilot import: some modules read paths at import time.
+from operator_auth_view import apply_streamlit_secrets
+
+apply_streamlit_secrets()
+
 from incident_copilot.log_parser import analyze_log_text
 from incident_copilot.sample_data import load_sample_log
 
 from incident_copilot.config import get_detection_settings
 
 from incident_copilot.monitor import (
+    LogSourceError,
     check_for_incident_signals,
     load_payment_api_logs,
+    payment_log_source,
 )
 
 from incident_copilot.incident_store import (
@@ -30,6 +37,13 @@ from incident_copilot.incident_store import (
 from incident_copilot.investigation_engine import (
     investigate_incident,
 )
+from incident_copilot import vector_store
+
+from operator_auth_view import (
+    SIGN_IN_REQUIRED_MESSAGE,
+    render_operator_sign_in,
+    require_dashboard_access,
+)
 
 from report_view import (
     render_investigation_report,
@@ -48,6 +62,9 @@ st.set_page_config(
     layout="wide",
 )
 
+# Private dashboards stop here until a viewer or operator signs in.
+require_dashboard_access()
+
 st.title("🔎 Agentic Incident Response Copilot")
 
 engineer_name = st.sidebar.text_input(
@@ -56,6 +73,33 @@ engineer_name = st.sidebar.text_input(
     help="Recorded in the incident timeline for every human action.",
 )
 st.session_state["engineer_name"] = engineer_name.strip()
+
+# Controls that change state are only enabled for a signed-in operator
+# (or when sign-in is off for local development).
+operator_authorized = render_operator_sign_in()
+actor = st.session_state["engineer_name"] if operator_authorized else ""
+
+
+@st.cache_resource(show_spinner="Preparing the knowledge base (first start)...")
+def prepare_knowledge_base() -> tuple[int, str | None]:
+    """Index the knowledge files once if the vector store is empty."""
+    try:
+        return vector_store.ensure_knowledge_base(), None
+    except Exception as error:  # noqa: BLE001 - retrieval failures are non-fatal
+        return 0, str(error)
+
+
+if vector_store.auto_init_enabled():
+    indexed_chunks, knowledge_base_error = prepare_knowledge_base()
+    if knowledge_base_error:
+        st.warning(
+            "Knowledge base could not be prepared; investigations will run "
+            f"without retrieved evidence. ({knowledge_base_error})"
+        )
+    elif indexed_chunks:
+        st.caption(
+            f"Knowledge base initialised with {indexed_chunks} chunks."
+        )
 
 status_filter = st.sidebar.multiselect(
     "Show incident statuses",
@@ -106,9 +150,24 @@ st.caption(
     "Thresholds are configured with IRC_* environment variables."
 )
 
-log_text = load_payment_api_logs()
+st.caption(f"Log source: {payment_log_source()}")
 
-if log_text.strip():
+try:
+    log_text = load_payment_api_logs()
+    log_source_error = None
+except LogSourceError as error:
+    log_text = ""
+    log_source_error = str(error)
+
+if log_source_error:
+    # Do not treat an unreachable log source as "no errors": skip detection
+    # and stale-incident recovery until the logs can be read again.
+    st.error(
+        "Could not read Payment API logs; monitoring is paused. "
+        f"{log_source_error}"
+    )
+
+elif log_text.strip():
 
     monitor_result = check_for_incident_signals(
         log_text=log_text,
@@ -408,9 +467,10 @@ if incidents:
             st.divider()
             st.markdown("### Incident Response (engineer actions)")
 
-            actor = st.session_state.get("engineer_name", "")
+            if not operator_authorized:
+                st.info(SIGN_IN_REQUIRED_MESSAGE)
 
-            if not actor:
+            elif not actor:
                 st.info(
                     "Enter your name in the sidebar to acknowledge, "
                     "assign, annotate, or resolve incidents."
@@ -494,10 +554,16 @@ if incidents:
             st.divider()
             st.markdown("### AI Incident Investigation")
 
+            if not operator_authorized:
+                st.caption(
+                    "Sign in as an operator to run an AI investigation."
+                )
+
             if st.button(
                 "Investigate with AI",
                 key=f"investigate_{incident_id}",
                 type="primary",
+                disabled=not operator_authorized,
             ):
 
                 try:
@@ -553,8 +619,11 @@ if incidents:
 
             render_remediation_panel(
                 saved,
-                st.session_state.get("engineer_name", ""),
+                actor,
                 report,
+                locked_reason=(
+                    None if operator_authorized else SIGN_IN_REQUIRED_MESSAGE
+                ),
             )
 
 

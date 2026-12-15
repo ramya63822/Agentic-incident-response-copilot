@@ -12,6 +12,7 @@ import streamlit as st
 
 from incident_copilot import remediation_engine as engine
 from incident_copilot.incident_store import CLOSED_STATUSES
+from incident_copilot.monitor import LogSourceError
 
 RISK_DISPLAY = {"Low": st.info, "Medium": st.warning, "High": st.error}
 VERIFICATION_DISPLAY = {
@@ -37,7 +38,7 @@ def _run(action, *args, **kwargs) -> None:
     """Call an engine function, rerun on success, show rule violations."""
     try:
         action(*args, **kwargs)
-    except (ValueError, LookupError) as error:
+    except (ValueError, LookupError, LogSourceError) as error:
         st.error(str(error))
         return
     st.rerun()
@@ -45,7 +46,7 @@ def _run(action, *args, **kwargs) -> None:
 
 def _render_recommendation(
     incident: dict, recommendation: dict, actor: str, report: dict | None,
-    pending_actions: set[str],
+    pending_actions: set[str], locked_reason: str | None = None,
 ) -> None:
     incident_id = incident["id"]
     action_id = recommendation["action_id"]
@@ -80,6 +81,9 @@ def _render_recommendation(
 
         if incident["status"] in CLOSED_STATUSES:
             st.caption("Incident is closed; remediation is disabled.")
+            return
+        if locked_reason:
+            st.caption(locked_reason)
             return
         if not actor:
             st.caption("Enter your name in the sidebar to approve or reject.")
@@ -180,9 +184,18 @@ def _render_history_item(item: dict, actor: str, incident_open: bool) -> None:
 
 
 def render_remediation_panel(
-    incident: dict, actor: str, report: dict | None = None
+    incident: dict,
+    actor: str,
+    report: dict | None = None,
+    locked_reason: str | None = None,
 ) -> None:
-    """Show recommendations, approval controls and remediation history."""
+    """Show recommendations, approval controls and remediation history.
+
+    With ``locked_reason`` (operator not signed in) every control is hidden
+    and the reason is shown instead; the panel stays read-only.
+    """
+    if locked_reason:
+        actor = ""
     st.markdown("### Remediation (simulated, approval required)")
     st.caption(
         "Actions come from a fixed allowlist and run only against simulated "
@@ -204,7 +217,8 @@ def render_remediation_panel(
         st.markdown("**Recommended actions**")
         for recommendation in plan["recommendations"]:
             _render_recommendation(
-                incident, recommendation, actor, report, pending_actions
+                incident, recommendation, actor, report, pending_actions,
+                locked_reason,
             )
     else:
         st.info(f"No automated action recommended. {plan['no_action_reason']}")

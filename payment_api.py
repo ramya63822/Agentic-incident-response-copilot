@@ -7,18 +7,35 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import FastAPI, HTTPException
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
+from incident_copilot.log_files import (
+    SafeRotatingFileHandler,
+    payment_log_file,
+    rotation_settings,
+    tail_lines,
+)
+from incident_copilot.security import (
+    API_TOKEN_ENV,
+    bearer_token,
+    env_flag,
+    get_api_token,
+    secrets_match,
+)
 
-# Store logs inside the project.
-BASE_DIR = Path(__file__).resolve().parent
-LOG_DIR = BASE_DIR / "data" / "logs"
+# Same .env as the dashboard (IRC_API_TOKEN etc.); real environment wins.
+load_dotenv()
+
+
+# Logs go to IRC_LOG_DIR (default <project>/data/logs).
+LOG_FILE = payment_log_file()
+LOG_DIR = LOG_FILE.parent
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-
-LOG_FILE = LOG_DIR / "payment_api.log"
 
 # Use UTC timestamps so the incident detector can parse them.
 class UTCFormatter(logging.Formatter):
@@ -30,7 +47,15 @@ formatter = UTCFormatter(
     datefmt="%Y-%m-%dT%H:%M:%S",
 )
 
-file_handler = logging.FileHandler(LOG_FILE, encoding="utf-8")
+# Bounded retention: rotate at IRC_LOG_ROTATE_BYTES (default 5 MiB) and keep
+# IRC_LOG_BACKUP_COUNT (default 3) older files; 0 bytes disables rotation.
+_rotate_bytes, _backup_count = rotation_settings()
+file_handler = SafeRotatingFileHandler(
+    LOG_FILE,
+    maxBytes=_rotate_bytes,
+    backupCount=_backup_count,
+    encoding="utf-8",
+)
 file_handler.setFormatter(formatter)
 
 logger = logging.getLogger("payment_api")
@@ -58,6 +83,59 @@ Scenario = Literal[
 LATENCY_SPIKE_SECONDS = float(os.getenv("IRC_SIMULATED_LATENCY_SECONDS", "1.5"))
 
 
+# GET /logs bounds: default and maximum lines per response, and the most
+# bytes read from the end of the log file for one response.
+LOGS_DEFAULT_LINES = 1000
+LOGS_MAX_LINES_DEFAULT = 5000
+LOGS_MAX_BYTES_DEFAULT = 2 * 1024 * 1024
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        return default
+    return value if value >= 1 else default
+
+
+def require_api_token(
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header()] = None,
+) -> None:
+    """Allow the request only with the configured token.
+
+    Fails closed: without a usable ``IRC_API_TOKEN`` the protected endpoints
+    are disabled (503). The token is accepted as ``Authorization: Bearer``
+    or ``X-API-Key`` and never in the URL, so it cannot end up in access logs.
+    """
+    expected = get_api_token()
+    if expected is None:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Endpoint disabled: {API_TOKEN_ENV} is not configured "
+            "(at least 16 characters).",
+        )
+    provided = bearer_token(authorization) or x_api_key
+    if not secrets_match(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Missing or invalid API token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+def require_token_for_payments(
+    authorization: Annotated[str | None, Header()] = None,
+    x_api_key: Annotated[str | None, Header()] = None,
+) -> None:
+    """``POST /payments`` is open unless ``IRC_PAYMENTS_REQUIRE_TOKEN`` is
+    true (recommended for public deployments: anonymous traffic would
+    otherwise write logs and trigger incidents)."""
+    if env_flag("IRC_PAYMENTS_REQUIRE_TOKEN"):
+        require_api_token(authorization, x_api_key)
+
+
 class PaymentRequest(BaseModel):
     amount: float = Field(gt=0, le=1_000_000)
     simulate_failure: bool = False
@@ -73,7 +151,37 @@ def health():
     return {"status": "healthy", "service": "payment-api"}
 
 
-@app.post("/payments")
+@app.get(
+    "/logs",
+    response_class=PlainTextResponse,
+    dependencies=[Depends(require_api_token)],
+)
+def read_logs(
+    lines: Annotated[int, Query(ge=1, description="Most recent lines to return")]
+    = LOGS_DEFAULT_LINES,
+):
+    """Return the most recent log lines as plain text (token required)."""
+    max_lines = _env_positive_int("IRC_LOGS_MAX_LINES", LOGS_MAX_LINES_DEFAULT)
+    if lines > max_lines:
+        raise HTTPException(
+            status_code=422,
+            detail=f"lines must be at most {max_lines}.",
+        )
+    max_bytes = _env_positive_int("IRC_LOGS_MAX_BYTES", LOGS_MAX_BYTES_DEFAULT)
+    # Continues into payment_api.log.1, .2 ... right after a rotation.
+    selected, truncated = tail_lines(LOG_FILE, lines, max_bytes)
+    body = "\n".join(selected) + ("\n" if selected else "")
+    return PlainTextResponse(
+        body,
+        headers={
+            "Cache-Control": "no-store",
+            "X-Log-Lines": str(len(selected)),
+            "X-Log-Truncated": "true" if truncated else "false",
+        },
+    )
+
+
+@app.post("/payments", dependencies=[Depends(require_token_for_payments)])
 def create_payment(payment: PaymentRequest):
     """Process a simulated payment.
 
@@ -168,9 +276,9 @@ def create_payment(payment: PaymentRequest):
     }
 
 
-@app.post("/demo/failure")
+@app.post("/demo/failure", dependencies=[Depends(require_api_token)])
 def generate_demo_failure():
-    """Generate one intentional error for monitoring tests."""
+    """Generate one intentional error for monitoring tests (token required)."""
     request_id = str(uuid.uuid4())
 
     logger.error(

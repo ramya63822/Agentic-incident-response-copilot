@@ -13,9 +13,18 @@ from pathlib import Path
 
 import streamlit as st
 
-from incident_copilot import evaluation_runner as runner
+from operator_auth_view import (
+    apply_streamlit_secrets,
+    render_operator_sign_in,
+    require_dashboard_access,
+)
+
+apply_streamlit_secrets()  # before incident_copilot imports
+
+from incident_copilot import evaluation_runner as runner  # noqa: E402
 
 st.set_page_config(page_title="Evaluation", page_icon="📊", layout="wide")
+require_dashboard_access()
 st.title("📊 Evaluation")
 st.caption(
     "Measures detection, classification and retrieval (rule-based section) "
@@ -40,6 +49,13 @@ def metric_table(metrics: dict, keys: list[str] | None = None) -> list[dict]:
 
 # ------------------------------------------------------------------ controls
 
+# Running the evaluation uses CPU and overwrites the exported results, so it
+# is limited to signed-in operators; viewing results stays open.
+operator_authorized = render_operator_sign_in()
+
+if not operator_authorized:
+    st.info("Sign in as an operator (sidebar) to run the evaluation.")
+
 with st.form("evaluation_controls"):
     include_retrieval = st.checkbox(
         "Evaluate retrieval (uses the local ChromaDB index and embedding model)",
@@ -50,9 +66,11 @@ with st.form("evaluation_controls"):
         options=["Offline (mock responses)", "Skip"],
         horizontal=True,
     )
-    run_clicked = st.form_submit_button("Run evaluation", type="primary")
+    run_clicked = st.form_submit_button(
+        "Run evaluation", type="primary", disabled=not operator_authorized
+    )
 
-if run_clicked:
+if run_clicked and operator_authorized:
     with st.spinner("Running evaluation..."):
         try:
             results = runner.run_evaluation(

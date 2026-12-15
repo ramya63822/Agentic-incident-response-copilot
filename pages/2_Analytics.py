@@ -13,9 +13,14 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
-from incident_copilot import analytics as an
+from operator_auth_view import apply_streamlit_secrets, require_dashboard_access
+
+apply_streamlit_secrets()  # before incident_copilot imports
+
+from incident_copilot import analytics as an  # noqa: E402
 
 st.set_page_config(page_title="Analytics", page_icon="📈", layout="wide")
+require_dashboard_access()
 st.title("📈 Incident Analytics")
 st.caption(
     "Computed from the incidents, timeline events and remediation records stored "

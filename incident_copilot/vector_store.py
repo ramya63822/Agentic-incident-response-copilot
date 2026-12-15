@@ -1,16 +1,23 @@
 
 """Create and query the ChromaDB knowledge base."""
 
+import os
+import threading
 from pathlib import Path
 
 import chromadb
+from dotenv import load_dotenv
 from sentence_transformers import SentenceTransformer
 
 from incident_copilot.document_processor import build_chunks
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
-CHROMA_DIR = BASE_DIR / "data" / "chroma_db"
+# Scripts such as rebuild_knowledge_base.py import this module first.
+load_dotenv()
+
+# IRC_CHROMA_DIR moves the persistent index (e.g. onto a volume).
+CHROMA_DIR = Path(os.getenv("IRC_CHROMA_DIR", "").strip() or BASE_DIR / "data" / "chroma_db")
 
 COLLECTION_NAME = "incident_knowledge"
 
@@ -50,6 +57,36 @@ def _require_collection():
     return collection
 
 
+AUTO_INIT_ENV = "IRC_AUTO_INIT_KNOWLEDGE_BASE"
+
+# Serialises initialisation within one process (Streamlit runs sessions in
+# threads). Across processes, index_documents uses deterministic ids and
+# upsert, so a concurrent second initialisation cannot add duplicates.
+_init_lock = threading.Lock()
+
+
+def auto_init_enabled() -> bool:
+    """``IRC_AUTO_INIT_KNOWLEDGE_BASE`` (default true)."""
+    raw = os.getenv(AUTO_INIT_ENV, "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def ensure_knowledge_base() -> int:
+    """Index the knowledge files if the collection is empty.
+
+    Returns the number of chunks indexed: 0 when the collection already has
+    data (it is never re-indexed or duplicated here; run
+    ``rebuild_knowledge_base.py`` after editing knowledge files).
+    """
+    collection = _require_collection()
+    if collection.count() > 0:
+        return 0
+    with _init_lock:
+        if collection.count() > 0:  # another session finished first
+            return 0
+        return index_documents()
+
+
 def index_documents() -> int:
     """Rebuild the knowledge base using current document chunks."""
 
@@ -70,7 +107,9 @@ def index_documents() -> int:
         normalize_embeddings=True,
     ).tolist()
 
-    collection.add(
+    # upsert, not add: chunk ids are deterministic, so concurrent or
+    # repeated indexing overwrites records instead of duplicating them.
+    collection.upsert(
         ids=[chunk["id"] for chunk in chunks],
         documents=[chunk["content"] for chunk in chunks],
         metadatas=[chunk["metadata"] for chunk in chunks],
@@ -110,6 +149,10 @@ def search_knowledge(
 
     collection = _require_collection()
     count = collection.count()
+
+    if count == 0 and auto_init_enabled():
+        ensure_knowledge_base()
+        count = collection.count()
 
     if count == 0:
         return []
