@@ -36,6 +36,9 @@ def test_page_runs_offline_evaluation_and_exports(results_dir):
     # Disclaimers are always visible next to the numbers.
     assert any("synthetic" in w.value for w in page.warning)
     assert any("hand-written fixtures" in e.value for e in page.error)
+    # Both notices are outside the tabs, so they show next to every metric.
+    in_tabs = [a.value for tab in page.tabs for a in [*tab.warning, *tab.error]]
+    assert not any("synthetic" in v or "hand-written" in v for v in in_tabs)
     assert any("Retrieval skipped" in i.value for i in page.info)
     labels = [m.label for m in page.metric]
     assert "Precision" in labels and "Citation validity" in labels

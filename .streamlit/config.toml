@@ -1,0 +1,74 @@
+# "Editorial Technical" theme. Colours used from Python live in ui_theme.py;
+# keep the two in step. Secrets belong in secrets.toml (git-ignored), not here.
+
+[server]
+# Serves ./static (fonts and their licences only) WITHOUT sign-in, so the
+# dashboard makes no external font requests. Never put other files there.
+enableStaticServing = true
+
+[client]
+# Navigation is drawn by ui_theme.render_navigation().
+showSidebarNavigation = false
+toolbarMode = "minimal"
+
+[theme]
+base = "light"
+primaryColor = "#1F4FFF"
+backgroundColor = "#FAFAF8"
+secondaryBackgroundColor = "#F3F3F0"
+textColor = "#1C1D20"
+linkColor = "#1F4FFF"
+borderColor = "#E4E4DF"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "6px"
+buttonRadius = "6px"
+font = "Inter, sans-serif"
+headingFont = "Inter, sans-serif"
+codeFont = "'JetBrains Mono', monospace"
+baseFontSize = 15
+codeFontSize = "0.82rem"
+headingFontSizes = ["1.75rem", "1.25rem", "1.05rem", "0.95rem", "0.9rem", "0.85rem"]
+headingFontWeights = [650, 620, 620, 600, 600, 600]
+metricValueFontSize = "1.5rem"
+metricValueFontWeight = 600
+codeBackgroundColor = "#F3F3F0"
+codeTextColor = "#1C1D20"
+dataframeBorderColor = "#E4E4DF"
+dataframeHeaderBackgroundColor = "#F3F3F0"
+# Status colours: always paired with a text label.
+redColor = "#B42318"
+redBackgroundColor = "#FBEDEB"
+redTextColor = "#9A1F15"
+orangeColor = "#B54708"
+orangeBackgroundColor = "#FBF0E4"
+orangeTextColor = "#8F3A08"
+yellowColor = "#A16207"
+yellowBackgroundColor = "#FAF3DC"
+yellowTextColor = "#744A06"
+greenColor = "#1B7F4B"
+greenBackgroundColor = "#E9F4EC"
+greenTextColor = "#17653D"
+blueColor = "#1F4FFF"
+blueBackgroundColor = "#EBEFFF"
+blueTextColor = "#1B3FC4"
+grayColor = "#62646A"
+grayBackgroundColor = "#EDEDE9"
+grayTextColor = "#55575D"
+chartCategoricalColors = ["#1F4FFF", "#D9622B"]
+
+[theme.sidebar]
+backgroundColor = "#F3F3F0"
+secondaryBackgroundColor = "#FFFFFF"
+
+[[theme.fontFaces]]
+family = "Inter"
+url = "app/static/fonts/inter-latin-wght-normal.woff2"
+weight = "100 900"
+style = "normal"
+
+[[theme.fontFaces]]
+family = "JetBrains Mono"
+url = "app/static/fonts/jetbrains-mono-latin-wght-normal.woff2"
+weight = "100 800"
+style = "normal"

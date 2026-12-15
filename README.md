@@ -113,8 +113,9 @@ Historical incidents and runbooks are context for an investigation; they are not
 ```text
 incident-response-copilot-starter/
 ├── app.py                         # Streamlit main page: monitoring, incidents, investigation
-├── report_view.py                 # Dashboard rendering of classifications and reports
+├── report_view.py                 # Investigation report and evidence explorer
 ├── remediation_view.py            # Dashboard remediation panel (approve/execute/verify)
+├── ui_theme.py                    # Shared styling, navigation and safe text helpers
 ├── operator_auth_view.py          # Private-dashboard gate, viewer/operator sign-in, secrets bridge
 ├── payment_api.py                 # Simulated payment-service API (token-protected /logs, /demo/failure)
 ├── traffic_simulator.py           # Generates normal and failure traffic
@@ -123,6 +124,8 @@ incident-response-copilot-starter/
 ├── pages/
 │   ├── 1_Evaluation.py            # Evaluation dashboard page
 │   └── 2_Analytics.py             # Incident analytics dashboard page (filters, charts, metrics)
+├── .streamlit/config.toml         # Theme (colours, fonts); secrets.toml is git-ignored
+├── static/fonts/                  # Inter and JetBrains Mono with licences (served without sign-in)
 ├── requirements.txt               # Direct dependencies, pinned to tested versions (CPU-only torch on Linux)
 ├── Dockerfile                     # One image for the dashboard and the payment API
 ├── .dockerignore                  # Keeps .env, local data and the venv out of the image
@@ -286,7 +289,17 @@ Every injected failure is logged with `reason=simulated_failure` and a `scenario
 python -m streamlit run app.py
 ```
 
-Open the local URL printed by Streamlit in your browser. The traffic simulator sends requests to the payment API, which writes them to its log. Each time the main page loads or reruns, the monitor checks the last 60 seconds of that log and records any incident it detects, so refresh the page while traffic is running. Expand an incident to review it, run its AI investigation or open its remediation panel. The **Evaluation** and **Analytics** pages are in the sidebar.
+Open the local URL printed by Streamlit in your browser. The traffic simulator sends requests to the payment API, which writes them to its log. Each time the main page loads or reruns, the monitor checks the last 60 seconds of that log and records any incident it detects, so refresh the page while traffic is running. Select an incident to review it, run its AI investigation or open its remediation panel. The **Evaluation** and **Analytics** pages are in the sidebar.
+
+The workspace lists incidents beside the selected one, which has five tabs:
+
+- **Overview:** details, stored evidence and engineer actions.
+- **Investigation:** the AI report, starting with whether the root cause is confirmed.
+- **Evidence:** citation checks, then each log line, runbook and past incident with the claims that cite it.
+- **Response:** simulated remediation with separate approve, execute and verify steps.
+- **Timeline:** every automatic and human change.
+
+The selected incident stays open when new incidents arrive or its status changes. Use **Check logs now** to run detection again without signing out.
 
 > Run `python -m streamlit` rather than a standalone `streamlit` command if multiple Python installations or virtual environments are present. This helps ensure Streamlit uses the same environment where project dependencies are installed.
 
@@ -298,7 +311,7 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **500 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), headless Streamlit smoke tests including report rendering and the approve/execute/verify flow, and deployment hardening (API-token checks on `/logs` and `/demo/failure`, bounded log tailing, HTTP log retrieval over a real local uvicorn server including redirect and token-leak checks, knowledge-base auto-initialisation against a temporary ChromaDB store, operator sign-in gating every dashboard control, private-dashboard and viewer access on every page, Streamlit-secrets handling, and log rotation including reading across rotated files and failed rotations on Windows). Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
+The latest recorded full-suite run completed with **556 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), headless Streamlit smoke tests including report rendering and the approve/execute/verify flow, and deployment hardening (API-token checks on `/logs` and `/demo/failure`, bounded log tailing, HTTP log retrieval over a real local uvicorn server including redirect and token-leak checks, knowledge-base auto-initialisation against a temporary ChromaDB store, operator sign-in gating every dashboard control, private-dashboard and viewer access on every page, Streamlit-secrets handling, and log rotation including reading across rotated files and failed rotations on Windows). Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
 
 ## Evaluation
 
@@ -448,7 +461,7 @@ Counting and grouping are done in SQLite, with filter values passed as query par
 
 ## Simulated remediation
 
-Each incident in the dashboard has a **Remediation (simulated, approval required)** panel.
+Select an incident in the workspace and open its **Response** tab to see the **Remediation (simulated, approval required)** panel.
 
 1. **Recommend.** The engine picks actions from a fixed allowlist by the incident's rule-based technical category:
 
@@ -671,7 +684,7 @@ Community Cloud runs only the Streamlit dashboard, so the payment API must be ho
 - The Groq SDK retries some failed requests on its own before the configured `IRC_LLM_MAX_ATTEMPTS` apply, so a slow investigation can take longer than `IRC_LLM_TIMEOUT_SECONDS`; live calls of 38–44 seconds were observed with the 30-second default.
 - A corrupted SQLite file, or one locked by another process beyond the 10-second busy timeout, stops the main and Analytics pages with Streamlit's error view. Writes are transactional, so no partial records are saved.
 - The embedding model is still loaded when the app starts. Unlike a damaged ChromaDB store, a missing model (not cached and not downloadable) is not handled separately; that case has not been tested.
-- On narrow windows the Analytics filter boxes truncate selected values, and the sidebar labels the main page "app" (the file name).
+- On narrow windows the Analytics filter boxes truncate selected values.
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.
 
 ## Security notes

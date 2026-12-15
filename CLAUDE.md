@@ -53,7 +53,7 @@ Data flows through files under `data/`, with paths derived from each module's `B
    - Model-stated limitations go in `limitations`; system-detected ones go in `system_limitations` (existing tests assert exact `limitations` contents). Root-cause downgrade reasons are appended to `limitations`.
    - `investigation_engine.investigate_incident(incident, allow_fallback=True)` (used by the dashboard) returns `build_fallback_report` output when an `InvestigationError` occurs; default `False` keeps raising.
 
-When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grounding.py`, and `report_view.py` in sync. `report_view.py` renders inside `st.expander`, so it must not use nested expanders.
+When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grounding.py`, and `report_view.py` in sync. `render_investigation_report` starts with the root-cause assessment; `render_evidence_explorer` lists each evidence source once with the claims that cite it. Both must keep "Root cause is not confirmed" visible.
 
 5. **Simulated remediation**:
    - **Allowlist and handlers.** `remediation_catalog.CATALOG` is the allowlist. Each action has a `simulated_environment.ACTION_HANDLERS` entry, which only updates the `simulated_components` table. `test_remediation_safety.py` asserts the handler keys equal the catalog keys and AST-scans the remediation files for subprocess, network or eval use.
@@ -63,7 +63,7 @@ When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grou
      - `execute_remediation`: requires an unexpired approval, an open incident and an allowlisted target. It applies a cooldown and a per-incident limit, claims the record with an atomic `approved -> executing` update, and records handler errors as `execution_failed`.
      - `verify_remediation`: combines simulated health with service log lines in the latest window after execution. A `recovered` result moves the incident to `Mitigated`; resolving stays human.
    - **Storage and settings.** Data lives in migration 3 tables (`remediation_actions`, `remediation_verifications`, `simulated_components`) plus `incident_events`. Limits come from `config.get_remediation_settings()` (`IRC_REMEDIATION_*`, `IRC_VERIFICATION_*`).
-   - **Dashboard.** `remediation_view.render_remediation_panel` renders inside the incident expander, so no nested expanders.
+   - **Dashboard.** `remediation_view.render_remediation_panel` renders in the incident detail's Response tab.
 
 6. **Evaluation**:
    - **Inputs.** `data/evaluation/scenarios.json` holds labelled synthetic scenarios as `[offset, level, message]` events, expanded by `evaluation_dataset.scenario_log_lines`. `mock_llm_responses.json` holds hand-written mock reports, cited by `LOG-n` position in the expanded lines.
@@ -94,6 +94,14 @@ When changing the report schema, keep `SYSTEM_INSTRUCTIONS`, `verify_node`/`grou
    - `incident_copilot/log_files.py`: `SafeRotatingFileHandler` (bounded retention, never drops a record when a Windows rename fails) and `tail_lines`, which reads into `payment_api.log.1`, `.2`… Every log reader must use it so detection sees lines rotated out of the current file.
    - `requirements.txt` pins torch three times (CPU wheel URLs for Linux x86_64 py3.11/3.12, PyPI elsewhere); keep the versions in step. It is also Streamlit Community Cloud's dependency file.
    - `tests/conftest.py` clears these variables for every test (autouse); set them with `monkeypatch.setenv` in tests.
+
+9. **Interface** (presentation only):
+   - **Theme.** `.streamlit/config.toml` holds the theme; `ui_theme.py` holds the shared helpers and a small constant stylesheet. Keep chart colours in `pages/2_Analytics.py` in step with the config.
+   - **Page order.** Every page calls `apply_streamlit_secrets()` before `incident_copilot` imports, then `set_page_config`, `apply_theme()`, `require_dashboard_access()`, `render_navigation()`. The built-in sidebar navigation is off, so add new pages to `ui_theme.PAGES`.
+   - **Untrusted text.** Log lines, LLM output and user input go through `escape()`, `prose()`, `mono()` or `log_block()`. Never use `unsafe_allow_html`, and never format values into `_CSS`.
+   - **Static files.** `static/` is served without sign-in: fonts and their licences only (a test checks this).
+   - **Selection.** The selected incident lives in `st.session_state["selected_incident_id"]` and the `?incident=` address. It must not change when incidents arrive, change status or leave the filter. Only the selected incident's widgets are rendered, keyed by incident id.
+   - **Evaluation notices.** `DATASET_NOTE` and `OFFLINE_NOTE` are shown above the tabs, so they are visible next to every metric.
 
 ## Testing conventions
 

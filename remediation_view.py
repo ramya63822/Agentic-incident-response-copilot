@@ -1,6 +1,6 @@
 """Streamlit panel for simulated, approval-gated remediation.
 
-Rendered inside an incident's ``st.expander`` (so no nested expanders).
+Rendered in the incident detail's Response tab.
 Every state change goes through :mod:`incident_copilot.remediation_engine`,
 which enforces the safety rules; this module only collects explicit
 engineer input and displays results.
@@ -13,6 +13,7 @@ import streamlit as st
 from incident_copilot import remediation_engine as engine
 from incident_copilot.incident_store import CLOSED_STATUSES
 from incident_copilot.monitor import LogSourceError
+from ui_theme import badge, bullets, escape, log_block, prose, timestamp
 
 RISK_DISPLAY = {"Low": st.info, "Medium": st.warning, "High": st.error}
 VERIFICATION_DISPLAY = {
@@ -32,6 +33,32 @@ STATUS_LABELS = {
     engine.STATUS_VERIFIED: "Recovery verified",
     engine.STATUS_VERIFICATION_FAILED: "Service not recovered",
 }
+STATUS_TONES = {
+    engine.STATUS_APPROVED: "blue",
+    engine.STATUS_EXECUTING: "blue",
+    engine.STATUS_EXECUTED: "orange",
+    engine.STATUS_EXECUTION_FAILED: "red",
+    engine.STATUS_VERIFIED: "green",
+    engine.STATUS_VERIFICATION_FAILED: "red",
+}
+# Steps finished in each state; states not listed ended at the decision.
+STEPS = ("Recommended", "Approved", "Executed (simulated)", "Recovery verified")
+STEPS_DONE = {
+    engine.STATUS_APPROVED: 2,
+    engine.STATUS_EXECUTING: 2,
+    engine.STATUS_EXECUTION_FAILED: 2,
+    engine.STATUS_EXECUTED: 3,
+    engine.STATUS_VERIFICATION_FAILED: 3,
+    engine.STATUS_VERIFIED: 4,
+}
+
+
+def _steps(done: int) -> str:
+    """Progress line: finished steps are ticked, the others are grey."""
+    return " :gray[→] ".join(
+        f":green[✓ {step}]" if number <= done else f":gray[{number} {step}]"
+        for number, step in enumerate(STEPS, start=1)
+    )
 
 
 def _run(action, *args, **kwargs) -> None:
@@ -52,32 +79,36 @@ def _render_recommendation(
     action_id = recommendation["action_id"]
 
     with st.container(border=True):
-        st.markdown(f"**{recommendation['title']}** → `{recommendation['target']}`")
-        RISK_DISPLAY.get(recommendation["risk_level"], st.warning)(
-            f"Risk: {recommendation['risk_level']}"
-            + (
-                f" (raised from {recommendation['base_risk_level']})"
-                if recommendation["risk_level"] != recommendation["base_risk_level"]
-                else ""
-            )
+        title_col, risk_col = st.columns([2.2, 1], vertical_alignment="center")
+        title_col.markdown(
+            f"**{recommendation['title']}** → `{recommendation['target']}`"
         )
+        with risk_col:
+            RISK_DISPLAY.get(recommendation["risk_level"], st.warning)(
+                f"Risk: {recommendation['risk_level']}"
+                + (
+                    f" (raised from {recommendation['base_risk_level']})"
+                    if recommendation["risk_level"] != recommendation["base_risk_level"]
+                    else ""
+                )
+            )
         for reason in recommendation["risk_reasons"]:
             st.caption(f"Risk note: {reason}")
         st.write(f"**Action:** {recommendation['description']}")
         st.write(f"**Why:** {recommendation['reason']}")
         st.write(f"**Expected outcome:** {recommendation['expected_outcome']}")
-        st.markdown(
+        risks_col, checks_col = st.columns(2, gap="medium")
+        risks_col.markdown(
             "**Risks:**\n" + "\n".join(f"- {risk}" for risk in recommendation["risks"])
         )
-        st.markdown(
+        checks_col.markdown(
             "**Check before approving:**\n"
             + "\n".join(f"- {item}" for item in recommendation["preconditions"])
         )
         st.caption(f"Rollback: {recommendation['rollback']}")
         if recommendation["evidence"]:
             st.markdown("**Supporting log evidence**")
-            for line in recommendation["evidence"]:
-                st.code(line, language="text")
+            log_block(recommendation["evidence"])
 
         if incident["status"] in CLOSED_STATUSES:
             st.caption("Incident is closed; remediation is disabled.")
@@ -127,8 +158,8 @@ def _render_verification(verification: dict) -> None:
     for check in details.get("checks", []):
         mark = "✅" if check["passed"] else "❌"
         st.caption(f"{mark} {check['check']}: {check['detail']}")
-    for line in details.get("error_lines", []):
-        st.code(line, language="text")
+    if details.get("error_lines"):
+        log_block(details["error_lines"])
 
 
 def _render_history_item(item: dict, actor: str, incident_open: bool) -> None:
@@ -138,25 +169,27 @@ def _render_history_item(item: dict, actor: str, incident_open: bool) -> None:
     with st.container(border=True):
         st.markdown(
             f"**#{remediation_id} {recommendation.get('title', item['action_id'])}** "
-            f"→ `{item['target'] or 'n/a'}` · risk {item['risk_level']} · "
-            f"**{STATUS_LABELS.get(item['status'], item['status'])}**"
+            f"→ `{item['target'] or 'n/a'}` · risk {item['risk_level']} "
+            + badge(STATUS_LABELS.get(item["status"], item["status"]),
+                    STATUS_TONES.get(item["status"], "gray"))
         )
+        if item["status"] in STEPS_DONE:
+            st.markdown(_steps(STEPS_DONE[item["status"]]))
         decision = "Rejected" if item["status"] == engine.STATUS_REJECTED else "Approved"
         st.caption(
-            f"{decision} by {item['decided_by']} at {item['decided_at'][:19]}"
-            + (f" — {item['decision_note']}" if item["decision_note"] else "")
+            f"{decision} by {escape(item['decided_by'])} at {timestamp(item['decided_at'])}"
+            + (f" — {escape(item['decision_note'])}" if item["decision_note"] else "")
         )
 
         result = item.get("execution_result")
         if result:
             st.caption(
-                f"Executed by {item['executed_by']} at {item['executed_at'][:19]} "
+                f"Executed by {escape(item['executed_by'])} at {timestamp(item['executed_at'])} "
                 "(simulated)"
             )
             if result.get("error"):
                 st.error(f"Execution failed: {result['error']}")
-            for step in result.get("steps", []):
-                st.write(f"- {step}")
+            bullets(result.get("steps", []))
 
         for verification in item.get("verifications", []):
             _render_verification(verification)
@@ -203,6 +236,11 @@ def render_remediation_panel(
         "contacted. AI output never selects an action."
     )
 
+    st.markdown(
+        "Each step needs its own click by a named engineer: "
+        "review → approve → execute → verify."
+    )
+
     plan = engine.recommend_remediations(incident, report)
     history = engine.list_remediations(incident["id"])
     pending_actions = {
@@ -225,11 +263,11 @@ def render_remediation_panel(
 
     if plan["related_hypotheses"]:
         st.markdown("**Related AI hypotheses (context only, not confirmed)**")
-        for hypothesis in plan["related_hypotheses"]:
-            st.write(
-                f"- {hypothesis['hypothesis']} "
-                f"(confidence {hypothesis['confidence']}, {hypothesis['grounding']})"
-            )
+        bullets(
+            f"{prose(' '.join(str(hypothesis['hypothesis']).split()))} "
+            f"(confidence {hypothesis['confidence']}, {hypothesis['grounding']})"
+            for hypothesis in plan["related_hypotheses"]
+        )
 
     if history:
         st.markdown("**Remediation history**")

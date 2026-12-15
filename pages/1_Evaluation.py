@@ -22,11 +22,14 @@ from operator_auth_view import (
 apply_streamlit_secrets()  # before incident_copilot imports
 
 from incident_copilot import evaluation_runner as runner  # noqa: E402
+from ui_theme import apply_theme, badge, page_header, render_navigation  # noqa: E402
 
 st.set_page_config(page_title="Evaluation", page_icon="📊", layout="wide")
+apply_theme()
 require_dashboard_access()
-st.title("📊 Evaluation")
-st.caption(
+render_navigation()
+page_header(
+    "Evaluation",
     "Measures detection, classification and retrieval (rule-based section) "
     "separately from investigation-report grounding and root-cause quality "
     "(LLM section) on a synthetic, hand-labelled scenario set."
@@ -109,11 +112,20 @@ st.markdown(
 for note in meta["notes"]:
     st.warning(note)
 
+# Above the tabs, so no metric can be read without it.
+llm = results["llm"]
+if llm.get("status") == "completed":
+    if llm["mode"] == runner.LLM_OFFLINE:
+        st.error(llm["note"])
+    else:
+        st.warning(llm["note"])
+
 rule_tab, llm_tab, export_tab = st.tabs(["Rule-based", "LLM", "Export"])
 
 # ---------------------------------------------------------------- rule-based
 
 with rule_tab:
+    st.markdown(badge("Synthetic scenarios: not production accuracy", "orange"))
     detection = results["rule_based"]["detection"]["metrics"]
     st.subheader("Incident detection")
     cols = st.columns(4)
@@ -196,14 +208,11 @@ with rule_tab:
 # ----------------------------------------------------------------------- LLM
 
 with llm_tab:
-    llm = results["llm"]
     if llm.get("status") != "completed":
         st.info(f"LLM evaluation {llm.get('status')}: {llm.get('reason', '')}")
     else:
         if llm["mode"] == runner.LLM_OFFLINE:
-            st.error(llm["note"])
-        else:
-            st.warning(llm["note"])
+            st.markdown(badge("Mock responses: not a measure of model quality", "red"))
         st.caption(
             f"Mode `{llm['mode']}` · {llm['scenarios_covered']} of "
             f"{llm['incident_scenarios']} incident scenarios evaluated."

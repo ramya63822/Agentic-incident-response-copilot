@@ -18,11 +18,14 @@ from operator_auth_view import apply_streamlit_secrets, require_dashboard_access
 apply_streamlit_secrets()  # before incident_copilot imports
 
 from incident_copilot import analytics as an  # noqa: E402
+from ui_theme import apply_theme, page_header, render_navigation  # noqa: E402
 
 st.set_page_config(page_title="Analytics", page_icon="📈", layout="wide")
+apply_theme()
 require_dashboard_access()
-st.title("📈 Incident Analytics")
-st.caption(
+render_navigation()
+page_header(
+    "Incident Analytics",
     "Computed from the incidents, timeline events and remediation records stored "
     "in SQLite. Incidents come from a simulated payment service; remediation is "
     "simulated."
@@ -30,9 +33,9 @@ st.caption(
 
 # Categorical slots 1-2 and a one-hue sequential ramp (light -> dark) for the
 # ordinal severity scale; text stays in the theme's ink colours.
-SERIES_1, SERIES_2 = "#2a78d6", "#eb6834"
-SEVERITY_COLOURS = {"Low": "#9ec5f4", "Medium": "#5598e7",
-                    "High": "#256abf", "Critical": "#0d366b"}
+SERIES_1, SERIES_2 = "#1F4FFF", "#D9622B"  # chartCategoricalColors in config.toml
+SEVERITY_COLOURS = {"Low": "#B9C6FF", "Medium": "#7F97FF",
+                    "High": "#1F4FFF", "Critical": "#12298A"}
 COUNT_AXIS = alt.Axis(tickMinStep=1, format="d")  # incident counts are whole numbers
 
 options = an.filter_options()
@@ -45,7 +48,7 @@ if options["first_date"] is None:
 
 # ------------------------------------------------------------------ filters
 
-with st.container(border=True):
+with st.container(border=True, key="analytics_filters"):
     cols = st.columns([3.6, 2, 2, 2, 2, 1.1])
     date_range = cols[0].date_input(
         "Detected between (UTC)",
@@ -166,7 +169,7 @@ else:
             alt.Chart(severity_long)
             # 70% of the space per period, capped so short ranges stay readable.
             .mark_bar(width=alt.ExprRef("min(64, 0.7 * bandwidth('x'))"),
-                      stroke="white", strokeWidth=1)
+                      stroke="#FAFAF8", strokeWidth=1)
             .encode(
                 x=period_axis,
                 y=alt.Y("incidents:Q", title="Detected incidents", axis=COUNT_AXIS),

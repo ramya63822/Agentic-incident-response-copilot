@@ -13,6 +13,10 @@ APP_PATH = str(Path(__file__).resolve().parent.parent / "app.py")
 
 @pytest.fixture
 def recent_incident_log(tmp_path, monkeypatch):
+    # Load the embedding model before writing the lines, so a slow first load
+    # cannot push them out of the 60 s detection window.
+    import incident_copilot.vector_store  # noqa: F401
+
     now = datetime.now(timezone.utc)
     lines = [
         f"{(now - timedelta(seconds=s)).strftime('%Y-%m-%dT%H:%M:%SZ')} "
@@ -222,39 +226,13 @@ def test_dashboard_approve_execute_verify_flow(isolated_db, recent_incident_log)
 
 
 # ---------------------------------------------------------------------------
-# Incident panels keep their identity (an open panel must not close)
+# The selected incident stays selected
 # ---------------------------------------------------------------------------
-# Open/closed is browser state AppTest cannot see. Streamlit keeps it as long
-# as the panel's key is unchanged, so these tests check the key given to each
-# panel on every rerun.
 
-
-@pytest.fixture
-def incident_panels(monkeypatch):
-    """Record ``(label, key)`` of incident panels; cleared by the test."""
-    import streamlit
-
-    # Load the embedding model before recent_incident_log writes its lines, so
-    # a slow first load cannot push them out of the 60 s detection window.
-    import incident_copilot.vector_store  # noqa: F401
-
-    panels = []
-    original = streamlit.expander
-
-    def recording_expander(label, *args, **kwargs):
-        if label.startswith("#"):
-            panels.append((label, kwargs.get("key")))
-        return original(label, *args, **kwargs)
-
-    monkeypatch.setattr(streamlit, "expander", recording_expander)
-    return panels
-
-
-def _rerun(app, panels):
-    panels.clear()
-    app.run()
-    assert not app.exception
-    return list(panels)
+DEPENDENCY_ERROR = (
+    "ERROR payment-api upstream fraud-check dependency timed out status=504 "
+    "reason=simulated_failure scenario=dependency_failure latency_ms=5"
+)
 
 
 def _write_log(log_file, messages):
@@ -264,55 +242,113 @@ def _write_log(log_file, messages):
     )
 
 
-def test_incident_panel_key_survives_status_change(
-    isolated_db, incident_panels, recent_incident_log
-):
+def _shown_incident(app) -> int:
+    """The incident in the detail panel (its investigate button names it)."""
+    [key] = [b.key for b in app.button if str(b.key).startswith("investigate_")]
+    return int(key.removeprefix("investigate_"))
+
+
+def _start(**query):
     app = AppTest.from_file(APP_PATH, default_timeout=120)
-    [(label, key)] = _rerun(app, incident_panels)
-    incident_id = incident_store.list_incidents()[0]["id"]
-    assert key == f"incident_panel_{incident_id}"
-    assert "(Active)" in label
-
-    incident_store.change_status(incident_id, "Acknowledged", "alice")
-
-    [(new_label, new_key)] = _rerun(app, incident_panels)
-    assert "(Acknowledged)" in new_label
-    assert new_key == key
+    for name, value in query.items():
+        app.query_params[name] = value
+    app.run()
+    assert not app.exception
+    return app
 
 
-def test_incident_panel_key_survives_new_incident_above(
-    isolated_db, incident_panels, recent_incident_log
-):
-    app = AppTest.from_file(APP_PATH, default_timeout=120)
-    [first] = _rerun(app, incident_panels)
-
-    _write_log(recent_incident_log, [
-        "ERROR payment-api upstream fraud-check dependency timed out status=504 "
-        "reason=simulated_failure scenario=dependency_failure latency_ms=5"
-    ] * 3)
-
-    panels = _rerun(app, incident_panels)
-    assert len(panels) == 2
-    assert panels[1] == first  # same panel, now in second position
-    assert panels[0][1] != first[1]  # keys are unique per incident
+def _two_incidents(log_file):
+    """Dashboard showing the first incident after a second one arrived."""
+    app = _start()
+    first = incident_store.list_incidents()[0]["id"]
+    _write_log(log_file, [DEPENDENCY_ERROR] * 3)
+    app.run()
+    assert not app.exception
+    [second] = [i["id"] for i in incident_store.list_incidents() if i["id"] != first]
+    return app, first, second
 
 
-def test_incident_panel_key_survives_alert_disappearing(
-    isolated_db, incident_panels, recent_incident_log
-):
-    app = AppTest.from_file(APP_PATH, default_timeout=120)
-    _rerun(app, incident_panels)
+def test_selection_survives_new_incident_above(isolated_db, recent_incident_log):
+    app, first, second = _two_incidents(recent_incident_log)
+
+    assert _shown_incident(app) == first
+    assert app.query_params["incident"] == str(first)
+    rows = [b.key for b in app.button if str(b.key).startswith("select_incident_")]
+    assert rows == [f"select_incident_{second}", f"select_incident_{first}"]
+
+
+def test_selecting_another_incident(isolated_db, recent_incident_log):
+    app, first, second = _two_incidents(recent_incident_log)
+
+    app.button(key=f"select_incident_{second}").click().run()
+    assert _shown_incident(app) == second
+    app.run()
+    assert _shown_incident(app) == second
+
+    app.button(key=f"select_incident_{first}").click().run()
+    assert _shown_incident(app) == first
+    app.button(key="open_detected_incident").click().run()  # alert is for second
+    assert _shown_incident(app) == second
+
+
+def test_selection_survives_status_change_and_filter(isolated_db, recent_incident_log):
+    app, first, _ = _two_incidents(recent_incident_log)
+
+    incident_store.change_status(first, "Acknowledged", "alice")
+    app.sidebar.multiselect[0].set_value(["Active"]).run()
+
+    assert _shown_incident(app) == first
+    assert any("outside the current status filter" in c.value for c in app.caption)
+
+
+def test_selection_survives_alert_disappearing(isolated_db, recent_incident_log):
+    app, first, second = _two_incidents(recent_incident_log)
     assert any("Incident detected" in e.value for e in app.error)
-    # Acknowledged incidents are not auto-recovered, so only the alert changes.
-    incident_id = incident_store.list_incidents()[0]["id"]
-    incident_store.change_status(incident_id, "Acknowledged", "alice")
-    before = _rerun(app, incident_panels)
+    for incident_id in (first, second):  # acknowledged ones do not auto-recover
+        incident_store.change_status(incident_id, "Acknowledged", "alice")
 
     _write_log(recent_incident_log, [
         "INFO payment-api request completed status=200 latency_ms=5"
     ])
+    app.run()
 
-    after = _rerun(app, incident_panels)
     assert not any("Incident detected" in e.value for e in app.error)
-    assert [key for _, key in before] == [f"incident_panel_{incident_id}"]
-    assert after == before
+    assert _shown_incident(app) == first
+
+
+def test_selection_survives_browser_refresh(isolated_db, recent_incident_log):
+    """A refresh starts a new session; only the page address is kept."""
+    _, first, second = _two_incidents(recent_incident_log)
+    assert _shown_incident(_start(incident=str(first))) == first
+    assert _shown_incident(_start(incident=str(second))) == second
+
+
+@pytest.mark.parametrize("value", ["999", "abc", "-1", "1; DROP TABLE incidents", "9" * 40, "\u00b2"])
+def test_invalid_incident_address_shows_newest(isolated_db, recent_incident_log, value):
+    app = _start(incident=value)
+    assert _shown_incident(app) == incident_store.list_incidents()[0]["id"]
+
+
+def test_untrusted_log_text_is_never_html(isolated_db, recent_incident_log):
+    payload = "<img src=x onerror=alert(1)> ![x](http://attacker.example/p.png)"
+    _write_log(recent_incident_log, [
+        f"ERROR payment-api database connection timeout status=500 {payload}"
+    ] * 3)
+    app = _start()
+
+    assert any(payload in c.value for c in app.code)  # shown, as plain code
+    assert all(not m.allow_html for m in app.markdown)
+    assert all("](http://attacker" not in m.value.replace("\\]", "") for m in app.markdown)
+    [style] = app.get("html")  # the constant stylesheet only
+    assert "attacker" not in str(style.proto) and "onerror" not in str(style.proto)
+
+
+def test_no_remediation_runs_without_a_click(isolated_db, recent_incident_log):
+    from incident_copilot import remediation_engine
+
+    app, first, second = _two_incidents(recent_incident_log)
+    app.button(key=f"select_incident_{second}").click().run()
+    app.button(key="check_logs_now").click().run()
+
+    assert remediation_engine.list_remediations(first) == []
+    assert remediation_engine.list_remediations(second) == []

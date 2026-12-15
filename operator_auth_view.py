@@ -139,16 +139,17 @@ def require_dashboard_access() -> None:
     right after ``st.set_page_config``."""
     if current_role() is not None:
         return
-    st.title("🔒 Private dashboard")
+    gate = st.container(key="sign_in_gate")
+    gate.title("🔒 Private dashboard")
     if not any_sign_in_configured():
-        st.error(
+        gate.error(
             "This dashboard is private (IRC_DASHBOARD_ACCESS=private), but "
             "neither IRC_OPERATOR_PASSWORD nor IRC_VIEWER_PASSWORD is "
             "configured, so nobody can sign in."
         )
         st.stop()
-    st.info("Sign in with the viewer or operator password to continue.")
-    _sign_in_form(st, "dashboard_sign_in", "Password")
+    gate.info("Sign in with the viewer or operator password to continue.")
+    _sign_in_form(gate, "dashboard_sign_in", "Password")
     st.stop()
 
 

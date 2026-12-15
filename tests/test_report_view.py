@@ -47,7 +47,7 @@ def shown_checks(app) -> list[str]:
     values = [item.value for item in app.markdown]
     following = values[values.index(HEADING) + 1:]
     end = next(i for i, value in enumerate(following) if value.startswith("### "))
-    return following[:end]
+    return [line for value in following[:end] for line in value.split("\n")]
 
 
 def test_string_check_is_unchanged():
