@@ -347,7 +347,10 @@ if incidents:
 
         with st.expander(
             f"#{incident_id} — {saved['title']} "
-            f"({saved['status']})"
+            f"({saved['status']})",
+            # Without a key, Streamlit identifies the panel by position and
+            # title, so it closes when its status or anything above it changes.
+            key=f"incident_panel_{incident_id}",
         ):
 
             # --------------------------------------

@@ -20,6 +20,93 @@ FACT_GROUNDING_LABELS = {
 }
 
 
+# Recommended checks have no fixed item schema, so the LLM returns plain
+# strings or objects such as {"check": ..., "evidence_ids": [...]}.
+CHECK_TEXT_KEYS = (
+    "check", "statement", "description", "recommendation", "action", "step",
+    "text", "title", "name",
+)
+CHECK_CITATION_KEYS = ("evidence_ids", "evidence_id", "citations")
+
+
+def _plain_text(value) -> str:
+    """Readable single-line text for any JSON-like value ("" when empty)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, dict):
+        parts = ((_field_label(key), _plain_text(item)) for key, item in value.items())
+        return "; ".join(f"{label}: {text}" for label, text in parts if text)
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(text for text in map(_plain_text, value) if text)
+    return " ".join(str(value).split())
+
+
+def _field_label(key) -> str:
+    label = str(key).replace("_", " ").strip()
+    return label[:1].upper() + label[1:]
+
+
+def _citation_ids(value) -> list[str]:
+    items = value if isinstance(value, (list, tuple, set)) else str(value or "").split(",")
+    return [text for text in map(_plain_text, items) if text]
+
+
+def format_check(check, known_ids=None) -> str:
+    """Format one recommended check for display; "" when it has no content.
+
+    Only builds display text: the report is never changed. Fields other than
+    the main text are kept as "Label: value", so nothing the model returned
+    is silently dropped. With ``known_ids``, citations that match no evidence
+    source are marked instead of being shown as if they were valid.
+    """
+    if not isinstance(check, dict):
+        return _plain_text(check)
+
+    text_key = next(
+        (
+            key for key in CHECK_TEXT_KEYS
+            if isinstance(check.get(key), str) and check[key].strip()
+        ),
+        None,
+    )
+    main = _plain_text(check[text_key]) if text_key else ""
+    details = _plain_text({
+        key: value for key, value in check.items()
+        if key != text_key and key not in CHECK_CITATION_KEYS
+    })
+    text = f"{main} ({details})" if main and details else main or details
+    if not text:
+        return ""
+
+    citations = []
+    for key in CHECK_CITATION_KEYS:
+        for citation in _citation_ids(check.get(key)):
+            if f"[{citation}]" in text or citation in citations:
+                continue
+            citations.append(citation)
+    if citations:
+        text += " [" + ", ".join(
+            citation if known_ids is None or citation in known_ids
+            else f"{citation} (not found in evidence sources)"
+            for citation in citations
+        ) + "]"
+    return text
+
+
+def _render_checks(report: dict, lookup: dict[str, dict]) -> None:
+    st.markdown("### Recommended Diagnostic Checks")
+    checks = report.get("recommended_checks") or []
+    if not isinstance(checks, (list, tuple)):
+        checks = [checks]
+    lines = [text for text in (format_check(check, lookup) for check in checks) if text]
+    if not lines:
+        st.info("No diagnostic checks were recommended.")
+    for line in lines:
+        st.write(f"- {line}")
+
+
 def render_technical_classification(technical: dict) -> None:
     """Show the deterministic technical classification and its evidence."""
     category = technical.get("category") or technical.get(
@@ -280,9 +367,7 @@ def render_investigation_report(report: dict) -> None:
         st.markdown("### Technical Classification")
         render_technical_classification(technical)
 
-    st.markdown("### Recommended Diagnostic Checks")
-    for check in report.get("recommended_checks", []):
-        st.write(f"- {check}")
+    _render_checks(report, lookup)
 
     _render_root_cause(report)
 

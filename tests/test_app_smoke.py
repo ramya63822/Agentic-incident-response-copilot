@@ -219,3 +219,100 @@ def test_dashboard_approve_execute_verify_flow(isolated_db, recent_incident_log)
     events = [e["event_type"] for e in incident_store.list_incident_events(incident_id)]
     assert {"remediation_approved", "remediation_executed",
             "remediation_verification"} <= set(events)
+
+
+# ---------------------------------------------------------------------------
+# Incident panels keep their identity (an open panel must not close)
+# ---------------------------------------------------------------------------
+# Open/closed is browser state AppTest cannot see. Streamlit keeps it as long
+# as the panel's key is unchanged, so these tests check the key given to each
+# panel on every rerun.
+
+
+@pytest.fixture
+def incident_panels(monkeypatch):
+    """Record ``(label, key)`` of incident panels; cleared by the test."""
+    import streamlit
+
+    # Load the embedding model before recent_incident_log writes its lines, so
+    # a slow first load cannot push them out of the 60 s detection window.
+    import incident_copilot.vector_store  # noqa: F401
+
+    panels = []
+    original = streamlit.expander
+
+    def recording_expander(label, *args, **kwargs):
+        if label.startswith("#"):
+            panels.append((label, kwargs.get("key")))
+        return original(label, *args, **kwargs)
+
+    monkeypatch.setattr(streamlit, "expander", recording_expander)
+    return panels
+
+
+def _rerun(app, panels):
+    panels.clear()
+    app.run()
+    assert not app.exception
+    return list(panels)
+
+
+def _write_log(log_file, messages):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log_file.write_text(
+        "\n".join(f"{now} {message}" for message in messages), encoding="utf-8"
+    )
+
+
+def test_incident_panel_key_survives_status_change(
+    isolated_db, incident_panels, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    [(label, key)] = _rerun(app, incident_panels)
+    incident_id = incident_store.list_incidents()[0]["id"]
+    assert key == f"incident_panel_{incident_id}"
+    assert "(Active)" in label
+
+    incident_store.change_status(incident_id, "Acknowledged", "alice")
+
+    [(new_label, new_key)] = _rerun(app, incident_panels)
+    assert "(Acknowledged)" in new_label
+    assert new_key == key
+
+
+def test_incident_panel_key_survives_new_incident_above(
+    isolated_db, incident_panels, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    [first] = _rerun(app, incident_panels)
+
+    _write_log(recent_incident_log, [
+        "ERROR payment-api upstream fraud-check dependency timed out status=504 "
+        "reason=simulated_failure scenario=dependency_failure latency_ms=5"
+    ] * 3)
+
+    panels = _rerun(app, incident_panels)
+    assert len(panels) == 2
+    assert panels[1] == first  # same panel, now in second position
+    assert panels[0][1] != first[1]  # keys are unique per incident
+
+
+def test_incident_panel_key_survives_alert_disappearing(
+    isolated_db, incident_panels, recent_incident_log
+):
+    app = AppTest.from_file(APP_PATH, default_timeout=120)
+    _rerun(app, incident_panels)
+    assert any("Incident detected" in e.value for e in app.error)
+    # Acknowledged incidents are not auto-recovered, so only the alert changes.
+    incident_id = incident_store.list_incidents()[0]["id"]
+    incident_store.change_status(incident_id, "Acknowledged", "alice")
+    before = _rerun(app, incident_panels)
+
+    _write_log(recent_incident_log, [
+        "INFO payment-api request completed status=200 latency_ms=5"
+    ])
+
+    after = _rerun(app, incident_panels)
+    assert not any("Incident detected" in e.value for e in app.error)
+    assert [key for _, key in before] == [f"incident_panel_{incident_id}"]
+    assert after == before
