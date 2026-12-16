@@ -1,10 +1,58 @@
 # Agentic Incident Response Copilot
 
-An AI-assisted incident investigation prototype for a simulated payment service. The project detects recurring application errors, stores incident evidence, retrieves operational knowledge, and uses an LLM to prepare structured investigation reports for engineer review. It also runs engineer-approved simulated remediation, evaluates its own pipeline against labelled scenarios, and reports incident analytics such as MTTD and MTTR from its stored records.
+**From a burst of log errors to an evidence-checked investigation and an engineer-approved response.**
 
-> **Project scope:** This is a development/portfolio prototype running against a simulated payment service and sample operational knowledge. It does not make production changes, restart real services, roll back deployments, or remediate anything automatically. Its remediation workflow runs only predefined **simulated** actions, and only after an engineer explicitly approves each one.
+LangGraph · RAG with ChromaDB and Sentence Transformers · Groq · FastAPI · Streamlit · SQLite · 556 automated tests
 
-## What it does
+> [!IMPORTANT]
+> **This is a portfolio prototype, not a production tool.** It watches a *simulated* payment service, and its remediation changes only *simulated* components. Nothing runs without an engineer's explicit approval.
+
+![Dashboard showing a detected database failure, incident counts, the incident list and the selected incident](docs/images/dashboard.png)
+
+[Demo](#demo) · [Overview](#project-overview) · [Capabilities](#key-capabilities) · [Architecture](#architecture) · [Screenshots](#application-screenshots) · [Testing and evaluation](#testing-and-evaluation) · [Setup](#installation-and-setup) · [Deployment](#deployment) · [Limitations and security](#limitations-and-security)
+
+## Demo
+
+<!-- Demo video: replace the sentence below with the public link once the 88.5-second video is hosted. -->
+An 88.5-second walkthrough has been recorded, but it is not linked here yet. It follows this path, which you can repeat on your own machine:
+
+1. Open the workspace, which reads logs from the simulated payment API.
+2. Inject database timeouts with `python traffic_simulator.py --scenario db_timeout`.
+3. Click **Check logs now**. Rules, not the LLM, detect the error burst and open an incident.
+4. Acknowledge the incident, then run the AI investigation.
+5. Read the report, which opens by saying the root cause is **not confirmed**, and follow its citations back to log lines and runbooks.
+6. Try to approve the simulated fix without confirming the review: it is refused. Confirm, and the approval is recorded.
+
+The video stops there and does not execute the action. To go on to execution and recovery checks, see [Simulated remediation](#simulated-remediation).
+
+## Project overview
+
+**The problem.** When a service starts failing, an engineer has to spot the pattern, find the right runbook, recall similar incidents and choose a safe next step, all under time pressure. An LLM can speed up the reading, but it can also state a wrong cause confidently or cite evidence that does not exist.
+
+**What the copilot does.** It detects failures in service logs with fixed rules, stores each one as an incident, retrieves relevant runbooks and past incidents, and asks an LLM for possible causes. Code then checks the LLM's citations before an engineer sees the report. If a predefined action fits the failure category, an engineer can approve, run and verify it against simulated components.
+
+**Why evidence and approval come first.**
+
+- **A plausible answer is not proof.** Every fact and hypothesis must point to a log line, runbook or past incident. Claims without support are set aside, and weakly supported hypotheses have their confidence capped.
+- **Uncertainty is shown, not hidden.** The report says whether the root cause is confirmed before it lists any hypothesis. Similar past incidents count as context, never as proof.
+- **The LLM has no control over actions.** It cannot choose, approve or run one. Actions come from a fixed allowlist, and a named engineer approves each one.
+
+## Key capabilities
+
+| Capability | How it works |
+|---|---|
+| **Multi-signal detection** | Rules look for error bursts, latency breaches and high error rates. All thresholds are configurable. |
+| **Deterministic classification** | Weighted rules assign one of eight failure categories or `unknown`, with severity, supporting log lines and an ambiguity flag. |
+| **LangGraph investigation** | Four steps run in order: classify, retrieve, investigate, verify. |
+| **Retrieval (RAG)** | Sentence Transformers embeddings in ChromaDB, filtered by failure category and service. Every result has a citation id. |
+| **Structured LLM reports** | A Groq-hosted model returns JSON with facts, hypotheses, missing evidence and suggested checks. If it is unavailable, a labelled rule-based report is shown. |
+| **Evidence validation** | Code checks citations, caps the confidence of hypotheses that current logs don't support, and withholds root-cause confirmation unless strict conditions are met. |
+| **Human-approved remediation** | Allowlisted, simulated actions with separate approve, execute and verify steps. High-risk actions need a written justification. |
+| **Recovery check and audit trail** | Recovery is checked against logs written after the action. Each decision and result goes into the incident timeline. |
+| **Evaluation and analytics** | Labelled synthetic scenarios measure the pipeline. A separate page calculates MTTD, MTTA, MTTR and trends from stored incidents. |
+
+<details>
+<summary><b>Full description of each capability</b></summary>
 
 - **Simulates a payment service:** A FastAPI application exposes payment endpoints and controlled failure scenarios for testing.
 - **Generates service traffic:** A traffic simulator sends normal and failing requests so monitoring and investigation can be exercised without a production system.
@@ -36,7 +84,22 @@ An AI-assisted incident investigation prototype for a simulated payment service.
   It can be filtered by date, category, severity, service and status. Metrics without the data they need show N/A. See [Incident analytics](#incident-analytics) for the definitions.
 - **Displays results:** Streamlit provides the incident dashboard, incident history, manual incident intake, AI investigation report view, and the evaluation and analytics pages.
 
+</details>
+
 ## Architecture
+
+![Architecture in three stages. Monitor: payment API, log collection, incident detection, classification. Investigate: classify, retrieve, investigate with an LLM, validate evidence. Respond: human approval, allowlisted remediation, recovery verification, audit trail](docs/images/architecture.png)
+
+**Data flow**
+
+1. **Monitor.** The payment API writes structured logs. The dashboard reads them from the local file, or over HTTP with a bearer token when the two services run separately. Rules detect and classify failures, and incidents are saved in SQLite.
+2. **Investigate.** An engineer starts each investigation. LangGraph classifies the incident, retrieves context, calls the LLM and validates the result. The report is kept in the browser session, not in SQLite.
+3. **Respond.** The remediation engine recommends actions from the rule-based category, never from the LLM's text. An investigation is therefore useful context but not a requirement. Approval, execution and verification are separate steps, each saved to the database.
+
+Monitoring runs inside the main dashboard page, each time that page loads or reruns; it is not a separate background process. The evaluation framework runs separately, on its own labelled scenarios rather than on stored incidents.
+
+<details>
+<summary><b>Component diagram in text form, including analytics</b></summary>
 
 ```text
                   Simulated payment traffic
@@ -78,7 +141,7 @@ An AI-assisted incident investigation prototype for a simulated payment service.
         Analytics page        Evaluation page
 ```
 
-Monitoring runs inside the main dashboard page, each time that page loads or reruns; it is not a separate background process. An engineer starts each investigation. Investigation reports are shown in the dashboard and are not written to SQLite. The evaluation framework runs separately, on its own labelled scenarios rather than on stored incidents.
+</details>
 
 ### LangGraph investigation stages
 
@@ -94,6 +157,33 @@ Monitoring runs inside the main dashboard page, each time that page loads or rer
 
 Historical incidents and runbooks are context for an investigation; they are not proof of the current incident's root cause. Findings are presented for human review. Investigation output never triggers remediation: the remediation engine below selects actions from its own allowlist and runs nothing without engineer approval.
 
+## Application screenshots
+
+All screenshots come from the running application, using a temporary database and failures injected by the traffic simulator. The reports shown are unedited live responses from the LLM.
+
+**Incident list and detail.** The selected incident stays open while new ones arrive.
+
+![Incident list beside the selected incident, with its details and stored log evidence](docs/images/incident-list-and-detail.png)
+
+| Investigation report | Hypotheses and uncertainty |
+|---|---|
+| ![Investigation report starting with the notice that the root cause is not confirmed](docs/images/investigation-report.png) | ![Two AI hypotheses, one with High and one with Low confidence, each with cited evidence](docs/images/hypotheses-and-uncertainty.png) |
+| Opens with the root-cause assessment, then cites evidence for each hypothesis. | From a separate simulated incident. The second hypothesis has Low confidence and lists what evidence is missing. |
+
+**RAG evidence explorer.** Each retrieved source appears with its relevance score and the claims that cite it.
+
+![Evidence explorer showing a runbook excerpt and a past incident marked as context only](docs/images/evidence-explorer.png)
+
+**Human approval workflow**
+
+| 1. Refused without a confirmed review | 2. Approved, waiting for a separate execute click |
+|---|---|
+| ![Approval form with an error saying explicit confirmation is required](docs/images/approval-refused.png) | ![Approved remediation with Execute simulated action and Cancel approval buttons](docs/images/approval-granted.png) |
+
+**3. Executed against a simulated component, then verified from the logs**
+
+![Remediation history showing all four steps complete and the recovery checks that passed](docs/images/recovery-verified.png)
+
 ## Technology stack
 
 | Area | Technologies |
@@ -106,12 +196,14 @@ Historical incidents and runbooks are context for an investigation; they are not
 | Retrieval and embeddings | ChromaDB, Sentence Transformers (`all-MiniLM-L6-v2`) |
 | Persistence | SQLite |
 | Testing | Pytest |
+| Packaging | Docker (one image for the dashboard and the payment API) |
 | Configuration | `python-dotenv`, environment variables |
 
-## Repository layout
+<details>
+<summary><b>Repository layout</b></summary>
 
 ```text
-incident-response-copilot-starter/
+Agentic-incident-response-copilot/
 ├── app.py                         # Streamlit main page: monitoring, incidents, investigation
 ├── report_view.py                 # Investigation report and evidence explorer
 ├── remediation_view.py            # Dashboard remediation panel (approve/execute/verify)
@@ -126,6 +218,7 @@ incident-response-copilot-starter/
 │   └── 2_Analytics.py             # Incident analytics dashboard page (filters, charts, metrics)
 ├── .streamlit/config.toml         # Theme (colours, fonts); secrets.toml is git-ignored
 ├── static/fonts/                  # Inter and JetBrains Mono with licences (served without sign-in)
+├── docs/images/                   # README screenshots and architecture diagram
 ├── requirements.txt               # Direct dependencies, pinned to tested versions (CPU-only torch on Linux)
 ├── Dockerfile                     # One image for the dashboard and the payment API
 ├── .dockerignore                  # Keeps .env, local data and the venv out of the image
@@ -170,140 +263,25 @@ incident-response-copilot-starter/
 
 Paths marked as generated are created locally and are not in Git. The source modules and test files in the repository are the definitive reference for the current implementation.
 
-## Requirements
+</details>
 
-- Python 3.11 recommended
-- Windows (developed and tested on Windows 11). On Linux, the dashboard has been started from the Docker image (Python 3.11, CPU-only PyTorch); the payment API has not yet been tested in a container, and the test suite has only been run on Windows. macOS has not been tested
-- A Groq API key for live LLM investigations
-- Internet access for the first download of the embedding model and for Groq API requests
+## Testing and evaluation
 
-`requirements.txt` lists only the packages the project uses directly, pinned to the versions the test suite was last run with: LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Pydantic, Uvicorn, Streamlit, Altair, pandas, `python-dotenv`, and Pytest and HTTPX for the tests. Their own dependencies are installed automatically and are not pinned, with one exception.
+These answer different questions, so read them separately:
 
-That exception is PyTorch: on Linux x86_64 (Python 3.11/3.12) it installs the CPU-only build directly from `download.pytorch.org`, which avoids several GB of unused CUDA libraries; elsewhere it installs `torch==2.15.0` from PyPI. See [Dependencies and CPU-only PyTorch](#dependencies-and-cpu-only-pytorch).
-
-## Setup on Windows PowerShell
-
-Open PowerShell in the project root:
-
-```powershell
-cd C:\Projects\incident-response-copilot-starter
-
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-If PowerShell blocks virtual-environment activation, call the environment's Python directly, replacing `python` with `.\.venv\Scripts\python.exe` in the commands in this README. For example:
-
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py
-```
-
-### Configure the Groq API
-
-Create a `.env` file in the project root and add:
-
-```dotenv
-GROQ_API_KEY=your_groq_api_key
-GROQ_MODEL=openai/gpt-oss-20b
-```
-
-`GROQ_MODEL` is optional; the investigation module defaults to `openai/gpt-oss-20b` when it is not set. Keep `.env` private and do not commit API keys to Git.
-
-### Detection, LLM and remediation settings (optional)
-
-Settings are read from environment variables (or `.env`). The detection defaults keep the original rule of 3 errors within 60 seconds.
-
-| Variable | Default | Meaning |
+| Check | Uses a real LLM? | What it tells you |
 |---|---|---|
-| `IRC_ERROR_THRESHOLD` | 3 | Errors needed for the error-burst signal |
-| `IRC_ERROR_WINDOW_SECONDS` | 60 | Sliding window for all signals |
-| `IRC_LOOKBACK_SECONDS` | 60 | How far back the dashboard reads live logs |
-| `IRC_LATENCY_THRESHOLD_MS` | 1000 | Latency treated as slow |
-| `IRC_LATENCY_BREACH_COUNT` | 3 | Slow requests needed for the latency signal |
-| `IRC_ERROR_RATE_THRESHOLD` | 0.5 | Failed-request ratio for the error-rate signal |
-| `IRC_ERROR_RATE_MIN_REQUESTS` | 6 | Minimum requests before error rate is evaluated |
-| `IRC_RECOVERY_AFTER_SECONDS` | 30 | Quiet period before unacknowledged incidents auto-recover |
-| `IRC_CORRELATION_WINDOW_SECONDS` | 300 | Time window for correlating incidents on one service |
-| `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines stored per incident |
-| `IRC_DB_PATH` | `data/incidents.db` | SQLite database location |
-| `IRC_LLM_TIMEOUT_SECONDS` | 30 | Timeout for each Groq request |
-| `IRC_LLM_MAX_ATTEMPTS` | 2 | Attempts for timeouts, rate limits, server errors and malformed JSON |
-| `IRC_LLM_RETRY_BACKOFF_SECONDS` | 1 | Linear back-off between transport retries |
-| `IRC_LLM_MAX_LOG_LINES` | 20 | Most recent stored log lines sent to the LLM and grounded (older lines are reported as omitted) |
-| `IRC_REMEDIATION_APPROVAL_TTL_SECONDS` | 900 | An approval must be executed within this time |
-| `IRC_REMEDIATION_COOLDOWN_SECONDS` | 120 | Minimum gap between runs of the same action on the same target |
-| `IRC_REMEDIATION_MAX_EXECUTIONS` | 3 | Remediation executions allowed per incident |
-| `IRC_VERIFICATION_WINDOW_SECONDS` | 60 | Log observation window before recovery can be confirmed |
-| `IRC_VERIFICATION_MIN_SUCCESSES` | 3 | Successful requests required in that window |
-| `IRC_VERIFICATION_MAX_ERRORS` | 0 | Errors or slow requests tolerated in that window |
-| `IRC_SIMULATE_REMEDIATION_FAILURE` | (empty) | Comma-separated action ids whose simulated run should fail (demo of the failure path) |
+| **Automated tests** | No, Groq is always mocked | The code behaves as specified. **All 556 tests passed** at the redesign checkpoint (commit `7c3f086`, Windows, Python 3.11). |
+| **Rule-based evaluation** | No | How detection, classification and retrieval behave on **synthetic**, hand-labelled scenarios. |
+| **Offline LLM evaluation** (default) | No, uses hand-written **mock responses** | Whether parsing, citation checks and scoring work. It says nothing about model quality. |
+| **Live LLM evaluation** (opt-in) | Yes, Groq | How the configured model performs on the same scenarios. Results vary, and **none are recorded in this repository**. |
 
-### Build or refresh the knowledge base
+> [!WARNING]
+> **Evaluation scores are not production accuracy.** All 46 scenarios are synthetic and were written by the author of the classification rules. Perfect detection scores mostly show that the negative scenarios are easy to separate.
 
-The vector index is generated locally and is not in Git. When the ChromaDB collection is empty, the dashboard indexes the knowledge files automatically on its first start (and a search on an empty collection does the same), so a fresh checkout or container works without a manual step. Set `IRC_AUTO_INIT_KNOWLEDGE_BASE=false` to turn this off. Indexing uses stable chunk ids and upserts, so concurrent or repeated initialisation does not create duplicates.
+![Evaluation page with notices above the scores saying that scenarios are synthetic and LLM responses are mocks](docs/images/evaluation.png)
 
-Automatic initialisation never touches a collection that already has data. Run the rebuild yourself after adding or changing runbooks or historical-incident documents:
-
-```powershell
-python rebuild_knowledge_base.py
-```
-
-The script rebuilds the local ChromaDB collection from the project knowledge files. The first embedding-model load may take longer because the model must be downloaded.
-
-## Run the application
-
-Use **three separate PowerShell terminals**, all opened in the project root and using the same `.venv` environment.
-
-**Terminal 1 — Start the simulated payment API**
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-python -m uvicorn payment_api:app --reload
-```
-
-**Terminal 2 — Generate payment traffic**
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-python traffic_simulator.py
-```
-
-The default pattern is five successful requests followed by three intentional failures. Choose a different simulated failure mode with `--scenario`:
-
-```powershell
-python traffic_simulator.py --scenario db_timeout          # database timeouts (HTTP 500)
-python traffic_simulator.py --scenario dependency_failure  # upstream dependency timeouts (HTTP 504)
-python traffic_simulator.py --scenario latency_spike       # slow but successful requests
-python traffic_simulator.py --scenario mixed --count 40    # rotate scenarios each cycle
-```
-
-Every injected failure is logged with `reason=simulated_failure` and a `scenario=` field. The latency spike really delays the request (`IRC_SIMULATED_LATENCY_SECONDS`, default 1.5), so logged `latency_ms` values are measured, not invented.
-
-**Terminal 3 — Start the Streamlit dashboard**
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-python -m streamlit run app.py
-```
-
-Open the local URL printed by Streamlit in your browser. The traffic simulator sends requests to the payment API, which writes them to its log. Each time the main page loads or reruns, the monitor checks the last 60 seconds of that log and records any incident it detects, so refresh the page while traffic is running. Select an incident to review it, run its AI investigation or open its remediation panel. The **Evaluation** and **Analytics** pages are in the sidebar.
-
-The workspace lists incidents beside the selected one, which has five tabs:
-
-- **Overview:** details, stored evidence and engineer actions.
-- **Investigation:** the AI report, starting with whether the root cause is confirmed.
-- **Evidence:** citation checks, then each log line, runbook and past incident with the claims that cite it.
-- **Response:** simulated remediation with separate approve, execute and verify steps.
-- **Timeline:** every automatic and human change.
-
-The selected incident stays open when new incidents arrive or its status changes. Use **Check logs now** to run detection again without signing out.
-
-> Run `python -m streamlit` rather than a standalone `streamlit` command if multiple Python installations or virtual environments are present. This helps ensure Streamlit uses the same environment where project dependencies are installed.
-
-## Run the tests
+### Run the tests
 
 From the project root, with the virtual environment active:
 
@@ -311,9 +289,16 @@ From the project root, with the virtual environment active:
 python -m pytest -v
 ```
 
-The latest recorded full-suite run completed with **556 tests passing**. The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), headless Streamlit smoke tests including report rendering and the approve/execute/verify flow, and deployment hardening (API-token checks on `/logs` and `/demo/failure`, bounded log tailing, HTTP log retrieval over a real local uvicorn server including redirect and token-leak checks, knowledge-base auto-initialisation against a temporary ChromaDB store, operator sign-in gating every dashboard control, private-dashboard and viewer access on every page, Streamlit-secrets handling, and log rotation including reading across rotated files and failed rotations on Windows). Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
+Groq is always mocked, so no API key is needed. Some retrieval tests query the local ChromaDB index, so build the knowledge base first.
 
-## Evaluation
+<details>
+<summary><b>What the test suite covers</b></summary>
+
+The suite covers document processing, evidence retrieval, provenance and technical classification, multi-signal detection, schema migrations, incident deduplication and lifecycle, the simulated payment API, monitoring, LangGraph nodes, graph integration, Groq/report failure handling, evidence grounding and root-cause verification, metadata-aware retrieval, LLM retries/timeouts and the deterministic fallback, the remediation workflow (recommendations, approval rules, guarded execution, recovery verification, audit trail, and static checks that the remediation code cannot run commands or open network connections), regression tests for the four evaluation findings, the evaluation framework (metric functions with hand-computed expectations, dataset validation, runner sections, export and the evaluation page), incident analytics (every metric checked against hand-computed values, all filters, empty and incomplete data, time-zone handling, and the analytics page), headless Streamlit smoke tests including report rendering and the approve/execute/verify flow, and deployment hardening (API-token checks on `/logs` and `/demo/failure`, bounded log tailing, HTTP log retrieval over a real local uvicorn server including redirect and token-leak checks, knowledge-base auto-initialisation against a temporary ChromaDB store, operator sign-in gating every dashboard control, private-dashboard and viewer access on every page, Streamlit-secrets handling, and log rotation including reading across rotated files and failed rotations on Windows).
+
+</details>
+
+### Run the evaluation
 
 ```powershell
 python run_evaluation.py                     # rule-based + retrieval + offline (mock) LLM evaluation
@@ -342,10 +327,10 @@ Each scenario stores compact `[offset, level, message]` events, which are expand
 **Rule-based section** (no LLM):
 - **Detection:** precision, recall, F1 and accuracy of multi-signal detection, using the default thresholds and no lookback filter.
 - **Classification:** accuracy (strict, unambiguous-only and lenient), per-category precision, recall and F1, macro averages, a confusion matrix over all nine labels, accuracy by confidence level, and precision and recall of the ambiguity flag.
-- **Retrieval:** document-level Precision@K, Recall@K, hit rate and MRR, in two variants. `pipeline` filters by the classifier's predicted category, as production does. `oracle_category` filters by the labelled category, to separate retrieval quality from classification errors. Precision@K divides by K, so with one or two relevant documents per scenario it is capped below 1 for larger K. Two noise measures cover incidents where little or nothing is relevant: documents (and historical incidents) returned when no document is relevant, and irrelevant documents returned for incidents classified as `unknown`.
+- **Retrieval:** document-level Precision@K, Recall@K, hit rate and MRR, in two variants. `pipeline` filters by the classifier's predicted category, as the application does. `oracle_category` filters by the labelled category, to separate retrieval quality from classification errors. Precision@K divides by K, so with one or two relevant documents per scenario it is capped below 1 for larger K. Two noise measures cover incidents where little or nothing is relevant: documents (and historical incidents) returned when no document is relevant, and irrelevant documents returned for incidents classified as `unknown`.
 
 **LLM section:**
-- **Offline mode** (`offline_mock`, the default) sends hand-written responses from `mock_llm_responses.json` through the production parser and the grounding and verification code. Some responses contain deliberate defects (invented citations, unsupported facts, wrong or context-only hypotheses, unwarranted root-cause confirmations, malformed JSON), each listed in the file. These metrics test the pipeline and the scoring code. **They say nothing about any model's quality.**
+- **Offline mode** (`offline_mock`, the default) sends hand-written responses from `mock_llm_responses.json` through the application's own parser and the grounding and verification code. Some responses contain deliberate defects (invented citations, unsupported facts, wrong or context-only hypotheses, unwarranted root-cause confirmations, malformed JSON), each listed in the file. These metrics test the pipeline and the scoring code. **They say nothing about any model's quality.**
 - **Live mode** sends every incident scenario to the configured Groq model. Its results vary from run to run.
 - **Metrics:** citation validity (ids the model cited that exist), fact grounding rate, unsupported-claim rate, lexical-fallback and context-only counts, hypothesis grounding mix, confidence caps, root-cause claims vs. confirmations vs. downgrades, and *unsafe confirmations* (confirmed despite historical context, without a log-supported High hypothesis, or with an unknown or ambiguous category; should always be 0).
 - **Root-cause quality:** hit@1, hit@3 and MRR on labelled scenarios. On scenarios without a labelled root cause, the abstention rate and the number of unwarranted confirmations. Matching uses labelled keyword groups: a transparent but crude stand-in for semantic agreement.
@@ -397,6 +382,144 @@ How to read these results:
 - **Behaviour change in the dashboard:** the default simulated failure (generic HTTP 500 on /payments) is now classified as ambiguous `payment_failure` with low confidence. As a result, the simulated remediation engine raises the risk of *Restart payment service* to High, which requires a written justification.
 
 These results come from 46 synthetic scenarios written by the same author as the classification rules. They are not estimates of production accuracy.
+
+## Installation and setup
+
+### Requirements
+
+- Python 3.11 recommended
+- Windows (developed and tested on Windows 11). On Linux, the dashboard and the payment API have run together from the Docker image (Python 3.11, CPU-only PyTorch), but that image was built before the interface redesign and has not been rebuilt since. The test suite has only been run on Windows, and macOS has not been tested
+- A Groq API key for live LLM investigations
+- Internet access for the first download of the embedding model and for Groq API requests
+
+`requirements.txt` lists only the packages the project uses directly, pinned to the versions the test suite was last run with: LangGraph, Groq, ChromaDB, Sentence Transformers, FastAPI, Pydantic, Uvicorn, Streamlit, Altair, pandas, `python-dotenv`, and Pytest and HTTPX for the tests. Their own dependencies are installed automatically and are not pinned, with one exception.
+
+That exception is PyTorch: on Linux x86_64 (Python 3.11/3.12) it installs the CPU-only build directly from `download.pytorch.org`, which avoids several GB of unused CUDA libraries; elsewhere it installs `torch==2.15.0` from PyPI. See [Dependencies and CPU-only PyTorch](#dependencies-and-cpu-only-pytorch).
+
+### Setup on Windows PowerShell
+
+Clone the repository, then create the environment from the project root:
+
+```powershell
+git clone https://github.com/ramya63822/Agentic-incident-response-copilot.git
+cd Agentic-incident-response-copilot
+
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+If PowerShell blocks virtual-environment activation, call the environment's Python directly, replacing `python` with `.\.venv\Scripts\python.exe` in the commands in this README. For example:
+
+```powershell
+.\.venv\Scripts\python.exe -m streamlit run app.py
+```
+
+#### Configure the Groq API
+
+Create a `.env` file in the project root and add:
+
+```dotenv
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-20b
+```
+
+`GROQ_MODEL` is optional; the investigation module defaults to `openai/gpt-oss-20b` when it is not set. Without a key, the dashboard still works and investigations show a clearly labelled rule-based report instead. Keep `.env` private and do not commit API keys to Git.
+
+No sign-in is needed for local development: with no passwords set, anyone who can open the local page can use every control. Streamlit listens on all network interfaces by default, so on a shared network add `--server.address=127.0.0.1` to the `streamlit run` command, or set the passwords described under [Access control](#access-control-and-a-private-demo).
+
+#### Detection, LLM and remediation settings (optional)
+
+Settings are read from environment variables (or `.env`). The detection defaults keep the original rule of 3 errors within 60 seconds.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IRC_ERROR_THRESHOLD` | 3 | Errors needed for the error-burst signal |
+| `IRC_ERROR_WINDOW_SECONDS` | 60 | Sliding window for all signals |
+| `IRC_LOOKBACK_SECONDS` | 60 | How far back the dashboard reads live logs |
+| `IRC_LATENCY_THRESHOLD_MS` | 1000 | Latency treated as slow |
+| `IRC_LATENCY_BREACH_COUNT` | 3 | Slow requests needed for the latency signal |
+| `IRC_ERROR_RATE_THRESHOLD` | 0.5 | Failed-request ratio for the error-rate signal |
+| `IRC_ERROR_RATE_MIN_REQUESTS` | 6 | Minimum requests before error rate is evaluated |
+| `IRC_RECOVERY_AFTER_SECONDS` | 30 | Quiet period before unacknowledged incidents auto-recover |
+| `IRC_CORRELATION_WINDOW_SECONDS` | 300 | Time window for correlating incidents on one service |
+| `IRC_MAX_EVIDENCE_LINES` | 50 | Evidence lines stored per incident |
+| `IRC_DB_PATH` | `data/incidents.db` | SQLite database location |
+| `IRC_LLM_TIMEOUT_SECONDS` | 30 | Timeout for each Groq request |
+| `IRC_LLM_MAX_ATTEMPTS` | 2 | Attempts for timeouts, rate limits, server errors and malformed JSON |
+| `IRC_LLM_RETRY_BACKOFF_SECONDS` | 1 | Linear back-off between transport retries |
+| `IRC_LLM_MAX_LOG_LINES` | 20 | Most recent stored log lines sent to the LLM and grounded (older lines are reported as omitted) |
+| `IRC_REMEDIATION_APPROVAL_TTL_SECONDS` | 900 | An approval must be executed within this time |
+| `IRC_REMEDIATION_COOLDOWN_SECONDS` | 120 | Minimum gap between runs of the same action on the same target |
+| `IRC_REMEDIATION_MAX_EXECUTIONS` | 3 | Remediation executions allowed per incident |
+| `IRC_VERIFICATION_WINDOW_SECONDS` | 60 | Log observation window before recovery can be confirmed |
+| `IRC_VERIFICATION_MIN_SUCCESSES` | 3 | Successful requests required in that window |
+| `IRC_VERIFICATION_MAX_ERRORS` | 0 | Errors or slow requests tolerated in that window |
+| `IRC_SIMULATE_REMEDIATION_FAILURE` | (empty) | Comma-separated action ids whose simulated run should fail (demo of the failure path) |
+
+#### Build or refresh the knowledge base
+
+The vector index is generated locally and is not in Git. When the ChromaDB collection is empty, the dashboard indexes the knowledge files automatically on its first start (and a search on an empty collection does the same), so a fresh checkout or container works without a manual step. Set `IRC_AUTO_INIT_KNOWLEDGE_BASE=false` to turn this off. Indexing uses stable chunk ids and upserts, so concurrent or repeated initialisation does not create duplicates.
+
+Automatic initialisation never touches a collection that already has data. Run the rebuild yourself after adding or changing runbooks or historical-incident documents:
+
+```powershell
+python rebuild_knowledge_base.py
+```
+
+The script rebuilds the local ChromaDB collection from the project knowledge files. The first embedding-model load may take longer because the model must be downloaded.
+
+### Run the application
+
+Use **three separate PowerShell terminals**, all opened in the project root and using the same `.venv` environment.
+
+**Terminal 1 — Start the simulated payment API**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m uvicorn payment_api:app --reload
+```
+
+**Terminal 2 — Generate payment traffic**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python traffic_simulator.py
+```
+
+The default pattern is five successful requests followed by three intentional failures. Choose a different simulated failure mode with `--scenario`:
+
+```powershell
+python traffic_simulator.py --scenario db_timeout          # database timeouts (HTTP 500)
+python traffic_simulator.py --scenario dependency_failure  # upstream dependency timeouts (HTTP 504)
+python traffic_simulator.py --scenario latency_spike       # slow but successful requests
+python traffic_simulator.py --scenario mixed --count 40    # rotate scenarios each cycle
+```
+
+Every injected failure is logged with `reason=simulated_failure` and a `scenario=` field. The latency spike really delays the request (`IRC_SIMULATED_LATENCY_SECONDS`, default 1.5), so logged `latency_ms` values are measured, not invented.
+
+**Terminal 3 — Start the Streamlit dashboard**
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m streamlit run app.py
+```
+
+Open the local URL printed by Streamlit in your browser. The traffic simulator sends requests to the payment API, which writes them to its log. Each time the main page loads or reruns, the monitor checks the last 60 seconds of that log and records any incident it detects, so refresh the page while traffic is running. Select an incident to review it, run its AI investigation or open its remediation panel. The **Evaluation** and **Analytics** pages are in the sidebar.
+
+The workspace lists incidents beside the selected one, which has five tabs:
+
+- **Overview:** details, stored evidence and engineer actions.
+- **Investigation:** the AI report, starting with whether the root cause is confirmed.
+- **Evidence:** citation checks, then each log line, runbook and past incident with the claims that cite it.
+- **Response:** simulated remediation with separate approve, execute and verify steps.
+- **Timeline:** every automatic and human change.
+
+The selected incident stays open when new incidents arrive or its status changes. Use **Check logs now** to run detection again without signing out.
+
+> Run `python -m streamlit` rather than a standalone `streamlit` command if multiple Python installations or virtual environments are present. This helps ensure Streamlit uses the same environment where project dependencies are installed.
 
 ## Investigation report contents
 
@@ -549,16 +672,40 @@ docker network create irc
 docker volume create irc-api-data
 docker volume create irc-dashboard-data
 
-docker run -d --name payment-api --network irc -p 8000:8000 \
+docker run -d --name payment-api --network irc -p 127.0.0.1:8000:8000 \
   -v irc-api-data:/data -e IRC_API_TOKEN -e IRC_PAYMENTS_REQUIRE_TOKEN=true \
   incident-copilot sh -c 'exec python -m uvicorn payment_api:app --host 0.0.0.0 --port 8000'
 
-docker run -d --name dashboard --network irc -p 8501:8501 \
+docker run -d --name dashboard --network irc -p 127.0.0.1:8501:8501 \
   -v irc-dashboard-data:/data \
   -e IRC_API_TOKEN -e IRC_OPERATOR_PASSWORD -e IRC_VIEWER_PASSWORD -e GROQ_API_KEY \
   -e IRC_PAYMENT_LOG_URL=http://payment-api:8000/logs -e IRC_ALLOW_INSECURE_LOG_URL=true \
   incident-copilot
 ```
+
+<details>
+<summary>The same commands in Windows PowerShell</summary>
+
+```powershell
+$env:IRC_API_TOKEN = "..."; $env:IRC_OPERATOR_PASSWORD = "..."; $env:IRC_VIEWER_PASSWORD = "..."; $env:GROQ_API_KEY = "..."
+docker network create irc
+docker volume create irc-api-data
+docker volume create irc-dashboard-data
+
+docker run -d --name payment-api --network irc -p 127.0.0.1:8000:8000 `
+  -v irc-api-data:/data -e IRC_API_TOKEN -e IRC_PAYMENTS_REQUIRE_TOKEN=true `
+  incident-copilot sh -c 'exec python -m uvicorn payment_api:app --host 0.0.0.0 --port 8000'
+
+docker run -d --name dashboard --network irc -p 127.0.0.1:8501:8501 `
+  -v irc-dashboard-data:/data `
+  -e IRC_API_TOKEN -e IRC_OPERATOR_PASSWORD -e IRC_VIEWER_PASSWORD -e GROQ_API_KEY `
+  -e IRC_PAYMENT_LOG_URL=http://payment-api:8000/logs -e IRC_ALLOW_INSECURE_LOG_URL=true `
+  incident-copilot
+```
+
+</details>
+
+Open `http://127.0.0.1:8501` and sign in with the operator password. Both ports are published on `127.0.0.1` only, so other machines cannot reach them. Because `IRC_PAYMENTS_REQUIRE_TOKEN=true`, set `IRC_API_TOKEN` in the terminal that runs `traffic_simulator.py` as well.
 
 `IRC_ALLOW_INSECURE_LOG_URL=true` is only acceptable here because the traffic stays on a private Docker network. Over the internet, use an `https://` URL.
 
@@ -658,7 +805,17 @@ Community Cloud runs only the Streamlit dashboard, so the payment API must be ho
 - **Resources:** documented limits (as of February 2024) are 690 MB–2.7 GB of memory and up to 2 CPUs.
 - **Visibility:** an app from a public repository is public. Keep `IRC_DASHBOARD_ACCESS=private`, or deploy from a private repository and use the viewer allow-list. Only one private app is allowed per workspace.
 
-## Current limitations and scope
+## Limitations and security
+
+### Key points
+
+- **Simulated environment.** The payment service, its failures, the knowledge base and all remediation targets are simulated. The project has not been connected to or validated on a production system.
+- **Polling, not background monitoring.** Detection runs only when the main dashboard page loads or reruns. If nobody has it open, nothing is watched, and failures outside the lookback window (60 seconds by default) are missed.
+- **A person approves every action.** Remediation is never automatic. Running an action updates a simulated component's state in SQLite; it does not restart a service, run a command or contact infrastructure.
+- **AI output needs review.** Checks confirm that cited evidence exists, not that the model interpreted it correctly.
+- **Basic access control.** Sign-in uses shared passwords, not user accounts. Without passwords, local development mode leaves every control open.
+
+### Detailed limitations
 
 - The payment API and traffic are simulated; this is not connected to a production monitoring environment.
 - The knowledge base contains project runbooks and historical examples. Retrieved historical incidents provide context, not proof.
@@ -687,7 +844,7 @@ Community Cloud runs only the Streamlit dashboard, so the payment API must be ho
 - On narrow windows the Analytics filter boxes truncate selected values.
 - Latency, throughput, cost, and production reliability have not been benchmarked; no p95 latency or production SLA is claimed.
 
-## Security notes
+### Security notes
 
 - Store API credentials in `.env` or your deployment platform's secret manager.
 - `IRC_API_TOKEN`, `IRC_OPERATOR_PASSWORD` and `GROQ_API_KEY` are only read from the environment. They are never written to logs, the database, error messages or the page; the token is only accepted in headers (never in the URL, so it cannot appear in access logs), and the dashboard refuses to send it over plain HTTP to a non-loopback host or to follow redirects.
